@@ -1,0 +1,21 @@
+{
+  "name": "happy-days-center-web",
+  "version": "1.0.0",
+  "description": "Web tuyển sinh & quản lý Trung tâm Âm nhạc Happy Days (Next.js App Router - Desktop & Mobile)",
+  "type": "module",
+  "scripts": {
+    "dev": "next dev --webpack -H 0.0.0.0 -p 3000",
+    "build": "next build --webpack",
+    "start": "next start -H 0.0.0.0 -p 3000",
+    "start:legacy": "node server.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "jsqr": "^1.4.0",
+    "lucide-react": "^1.81.0",
+    "next": "^16.4.6",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "xlsx": "^0.18.5"
+  }
+}

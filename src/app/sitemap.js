@@ -1,0 +1,43 @@
+import { SITE_URL, getPublicCourses, getPublicPosts } from '../lib/public-content.mjs';
+
+export const dynamic = 'force-dynamic';
+
+export default function sitemap() {
+  const staticPaths = [
+    '/',
+    '/gioi-thieu',
+    '/am-nhac',
+    '/am-nhac/khoa-hoc',
+    '/giao-vien',
+    '/lich-khai-giang',
+    '/tin-tuc-su-kien',
+    '/lien-he',
+    '/dang-ky-hoc-thu',
+    '/chinh-sach-bao-mat',
+  ];
+
+  const entries = staticPaths.map((p) => ({
+    url: `${SITE_URL}${p}`,
+    changeFrequency: p === '/' ? 'daily' : 'weekly',
+    priority: p === '/' ? 1.0 : 0.8,
+  }));
+
+  for (const course of getPublicCourses('am_nhac')) {
+    entries.push({
+      url: `${SITE_URL}${course.href}`,
+      changeFrequency: 'weekly',
+      priority: 0.7,
+    });
+  }
+
+  const { posts } = getPublicPosts({ limit: 50 });
+  for (const post of posts) {
+    entries.push({
+      url: `${SITE_URL}/tin-tuc-su-kien/${post.slug}`,
+      changeFrequency: 'monthly',
+      priority: 0.6,
+    });
+  }
+
+  return entries;
+}

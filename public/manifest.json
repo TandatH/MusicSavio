@@ -1,0 +1,21 @@
+{
+  "name": "Happy Days - Trung tâm Âm nhạc",
+  "short_name": "Happy Days",
+  "description": "Đào tạo Âm nhạc và quản lý học viên, lịch học, điểm danh, giáo viên, tài chính và cổng phụ huynh Happy Days.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8f7f4",
+  "theme_color": "#1d4ed8",
+  "icons": [
+    {
+      "src": "/images/logo-emblem.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

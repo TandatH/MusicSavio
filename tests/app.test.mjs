@@ -1,0 +1,768 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import * as XLSX from 'xlsx';
+import { calculateCourseSchedule, findScheduleConflicts, parseStudyDays } from '../lib/schedule.mjs';
+import { generateQrSvg } from '../lib/qr.mjs';
+import { buildVietQrPayload } from '../lib/vietqr.mjs';
+import { createSessionToken, hashPassword, resolveEffectivePermissions, ROLE_PERMISSIONS, verifyPassword, verifySessionToken } from '../lib/auth.mjs';
+import { calculateDistanceMeters, evaluateCheckinGps } from '../lib/geo.mjs';
+import { initDatabase, recalculateEnrollment } from '../lib/db.mjs';
+import { execFileSync } from 'node:child_process';
+import {
+  buildFilteredStudentsExcelBuffer,
+  closeDb,
+  computeTeacherPayroll,
+  enrichCheckinsWithShiftStatus,
+  getEffectiveDept,
+  getEnrichedStudentsForUser,
+  getParentPortalData,
+  getTeacherScopeId,
+  importStudentsFromExcelBuffer,
+  logStudentHistory,
+  nextCode,
+  teacherOwnsEnrollment,
+  teacherTeachesStudent,
+} from '../src/lib/center-service.mjs';
+import { applyStudentFiltersAndSort, extractStudentFilterOptions } from '../src/lib/student-view.mjs';
+import {
+  filterActiveIntakes,
+  filterPublicCourses,
+  filterPublicTeachers,
+  formatTuitionDisplay,
+  isValidVNPhone,
+  validateTrialLeadInput,
+} from '../lib/validation.mjs';
+import { createTrialLead } from '../lib/lead-adapter.mjs';
+
+test('Schedule calculation skips holidays, shifts for excused absences, and detects conflicts', () => {
+  assert.deepEqual(parseStudyDays('2,4'), [1, 3]);
+  assert.deepEqual(parseStudyDays('7CN'), [0, 6]);
+
+  const base = calculateCourseSchedule({
+    startDate: '2026-11-02',
+    studyDays: '2,4',
+    totalSessions: 4,
+    holidays: [],
+    excusedCount: 0,
+  });
+  assert.deepEqual(base.sessionDates, ['2026-11-02', '2026-11-04', '2026-11-09', '2026-11-11']);
+
+  const withHolidayAndExcused = calculateCourseSchedule({
+    startDate: '2026-11-02',
+    studyDays: '2,4',
+    totalSessions: 4,
+    holidays: ['2026-11-04'],
+    excusedCount: 1,
+  });
+  assert.equal(withHolidayAndExcused.sessionDates.length, 5);
+  assert.equal(withHolidayAndExcused.expectedEndDate, '2026-11-18');
+
+  const conflicts = findScheduleConflicts(
+    [
+      {
+        id: 10,
+        status: 'Đang học',
+        student_name: 'Tâm An',
+        course_name: 'Piano 2HV',
+        class_format: '2HV',
+        study_days: '2,4',
+        study_time: '17:00-17:45',
+        teacher_id: 2,
+        room: 'Phòng Piano 1',
+      },
+    ],
+    {
+      study_days: '4,6',
+      study_time: '17:30-18:15',
+      teacher_id: 2,
+      room: 'Phòng Piano 1',
+    }
+  );
+  assert.equal(conflicts.length, 1);
+  assert.equal(conflicts[0].sameTeacher, true);
+  assert.equal(conflicts[0].sameRoom, true);
+});
+
+test('Auth hashing & token verification', () => {
+  const hash = hashPassword('secret123');
+  assert.equal(verifyPassword('secret123', hash), true);
+  assert.equal(verifyPassword('wrong', hash), false);
+
+  const token = createSessionToken({ id: 1, username: 'admin', role: 'admin', full_name: 'Admin' });
+  const payload = verifySessionToken(token);
+  assert.equal(payload.username, 'admin');
+  assert.equal(verifySessionToken(token + 'tamper'), null);
+});
+
+test('VietQR EMVCo payload & QR SVG generation', () => {
+  const payload = buildVietQrPayload({
+    bankCode: 'MB',
+    accountNo: '0909759026',
+    amount: 1800000,
+    description: 'HV004 HP-2026-003',
+  });
+  assert.ok(payload.startsWith('000201'));
+  assert.ok(payload.includes('970422'));
+  assert.ok(payload.includes('1800000'));
+  assert.equal(payload.slice(-8, -4), '6304');
+
+  const svg = generateQrSvg(payload, { sizePx: 180 });
+  assert.ok(svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg"'));
+  assert.ok(svg.endsWith('</svg>'));
+});
+
+test('Database schema initializes homework, settings, and Excel export works', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hd-next-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const db = initDatabase(dbPath);
+  try {
+    const hwCount = db.prepare('SELECT COUNT(*) as c FROM homework').get().c;
+    assert.ok(hwCount >= 2);
+    const bank = db.prepare("SELECT value FROM settings WHERE key = 'bank_code'").get();
+    assert.equal(bank.value, 'MB');
+
+    const students = db.prepare('SELECT code, full_name FROM students').all();
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(students), 'HV');
+    const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    assert.ok(buf.length > 100);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Python openpyxl generates styled template & export, and smart importer parses DSHV Happy Days.xlsx', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hd-xlsx-test-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const db = initDatabase(dbPath);
+  db.close();
+
+  const tplPath = path.join(tmpDir, 'template.xlsx');
+  const expPath = path.join(tmpDir, 'export.xlsx');
+  try {
+    execFileSync('python', ['scripts/excel_tools.py', 'template', tplPath, dbPath]);
+    execFileSync('python', ['scripts/excel_tools.py', 'export', expPath, dbPath]);
+
+    assert.ok(fs.existsSync(tplPath));
+    assert.ok(fs.existsSync(expPath));
+
+    const tplWb = XLSX.read(fs.readFileSync(tplPath), { type: 'buffer' });
+    assert.deepEqual(tplWb.SheetNames, ['DS HỌC VIÊN', 'KHÓA HỌC', 'GIÁO VIÊN', 'GIÁO TRÌNH', 'NGÀY LỄ NGHỈ']);
+
+    const expWb = XLSX.read(fs.readFileSync(expPath), { type: 'buffer' });
+    assert.ok(expWb.SheetNames.includes('TỔNG QUAN'));
+    assert.ok(expWb.SheetNames.includes('HỌC PHÍ & CÔNG NỢ'));
+
+    // Verify smart importer handles original DSHV Happy Days.xlsx cleanly
+    if (fs.existsSync('DSHV Happy Days.xlsx')) {
+      process.env.CENTER_DB_PATH = dbPath;
+      const sampleBuf = fs.readFileSync('DSHV Happy Days.xlsx');
+      const res = importStudentsFromExcelBuffer(sampleBuf);
+      // Lê Thụy Tâm An is already seeded, dropdown reference rows 6..16 must be skipped cleanly
+      assert.equal(res.sheetName, 'DS HỌC VIÊN Full');
+      assert.ok(res.skipped >= 1);
+      // Normalized dedup should prevent 0-price duplicate course and spaced textbook duplicates
+      assert.equal(res.importedCourses, 0);
+      assert.equal(res.importedCurriculums, 0);
+    }
+  } finally {
+    closeDb();
+    delete process.env.CENTER_DB_PATH;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('GPS Haversine distance & check-in geofence evaluation', () => {
+  const branch = { latitude: 10.7769, longitude: 106.7009, gps_radius_m: 150 };
+  const sameSpot = evaluateCheckinGps(branch, { latitude: 10.7771, longitude: 106.7010, accuracy_m: 18 });
+  assert.equal(sameSpot.hasTeacherGps, true);
+  assert.equal(sameSpot.location_status, 'Hợp lệ');
+  assert.ok(sameSpot.distance_m <= 50);
+
+  const farSpot = evaluateCheckinGps(branch, { latitude: 10.7850, longitude: 106.7009, accuracy_m: 20 });
+  assert.equal(farSpot.location_status, 'Ngoài phạm vi');
+  assert.ok(farSpot.distance_m > 800);
+
+  const noGps = evaluateCheckinGps(branch, {});
+  assert.equal(noGps.hasTeacherGps, false);
+  assert.equal(noGps.location_status, 'Không có GPS');
+
+  assert.equal(calculateDistanceMeters(10.7769, 106.7009, 10.7769, 106.7009), 0);
+});
+
+test('Music-only Happy Day roles keep admin full control and isolate teacher permissions', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hd-scope-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const db = initDatabase(dbPath);
+  try {
+    const admin = db.prepare("SELECT * FROM users WHERE username = 'admin'").get();
+    const gvMusic = db.prepare("SELECT * FROM users WHERE username = 'giaovu'").get();
+    const removedGvEng = db.prepare("SELECT * FROM users WHERE username = 'giaovu_anhvan'").get();
+    const tMusic = db.prepare("SELECT * FROM users WHERE username = 'srha'").get();
+    const removedTEng = db.prepare("SELECT * FROM users WHERE username = 'cominhthu'").get();
+    const engCourses = db.prepare("SELECT COUNT(*) as c FROM courses WHERE department = 'Tiếng Anh'").get().c;
+
+    assert.equal(getEffectiveDept(admin), null);
+    assert.equal(getEffectiveDept(gvMusic), null);
+    assert.equal(gvMusic.role, 'staff');
+    assert.equal(getEffectiveDept(tMusic), 'Âm nhạc');
+    assert.equal(removedGvEng, undefined);
+    assert.equal(removedTEng, undefined);
+    assert.equal(engCourses, 0);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('T-01: Vietnamese phone validation accepts valid VN numbers and rejects invalid formats', () => {
+  assert.equal(isValidVNPhone('0909759026'), true);
+  assert.equal(isValidVNPhone('0909 759 026'), true);
+  assert.equal(isValidVNPhone('+84918445566'), true);
+  assert.equal(isValidVNPhone(''), false);
+  assert.equal(isValidVNPhone('khongphaiso'), false);
+  assert.equal(isValidVNPhone('09123'), false);
+});
+
+test('T-02 & T-03: Trial form validation blocks missing required fields, non-music division, or missing consent', () => {
+  const missingReq = validateTrialLeadInput({
+    name: 'A',
+    phone: '',
+    divisionId: '',
+    consent: true,
+  });
+  assert.equal(missingReq.ok, false);
+  assert.ok(missingReq.errors.name);
+  assert.ok(missingReq.errors.phone);
+  assert.ok(missingReq.errors.divisionId);
+
+  const invalidDivision = validateTrialLeadInput({
+    name: 'Chị Lan Anh',
+    phone: '0918445566',
+    divisionId: 'tieng_anh',
+    consent: true,
+  });
+  assert.equal(invalidDivision.ok, false);
+  assert.ok(invalidDivision.errors.divisionId);
+
+  const missingConsent = validateTrialLeadInput({
+    name: 'Chị Lan Anh',
+    phone: '0918445566',
+    divisionId: 'am_nhac',
+    consent: false,
+  });
+  assert.equal(missingConsent.ok, false);
+  assert.ok(missingConsent.errors.consent);
+});
+
+test('T-04 & T-05: createTrialLead persists valid Music lead with consent and ignores honeypot spam', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-leads-'));
+  const db = initDatabase(path.join(tmpDir, 'test.sqlite'));
+  try {
+    const valid = await createTrialLead(db, {
+      name: 'Chị Thanh Hà',
+      phone: '0938221199',
+      divisionId: 'am_nhac',
+      consent: true,
+      note: 'Học thử Piano',
+    });
+    assert.equal(valid.ok, true);
+    assert.equal(valid.lead.division_id, 'am_nhac');
+    assert.equal(valid.lead.department, 'Âm nhạc');
+    assert.equal(valid.lead.consent, 1);
+
+    const spam = await createTrialLead(db, {
+      name: 'Spam Bot',
+      phone: '0909759026',
+      divisionId: 'am_nhac',
+      consent: true,
+      website: 'https://spam.example.com',
+    });
+    assert.equal(spam.ok, false);
+    assert.equal(spam.honeypotTriggered, true);
+    assert.equal(db.prepare('SELECT COUNT(*) as c FROM leads').get().c, 1);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('T-06, T-07, T-08, T-09, T-10: Public filtering hides unpublished items, missing tuition, and past intakes', () => {
+  const courses = [
+    { id: 1, name: 'Piano Cơ bản', department: 'Âm nhạc', divisionId: 'am_nhac', published: 1, show_tuition: 1, price: 3000000 },
+    { id: 2, name: 'Piano Ẩn', department: 'Âm nhạc', divisionId: 'am_nhac', published: 0, show_tuition: 1, price: 3000000 },
+    { id: 3, name: 'Guitar Liên hệ', department: 'Âm nhạc', divisionId: 'am_nhac', published: 1, show_tuition: 0, price: 1800000 },
+  ];
+
+  // T-06 & T-07 & T-10: Division filter excludes unpublished courses
+  const musicOnly = filterPublicCourses(courses, 'am_nhac');
+  assert.deepEqual(musicOnly.map((c) => c.id), [1, 3]);
+
+  // T-07 on teachers
+  const teachers = [
+    { id: 1, department: 'Âm nhạc', published: 1 },
+    { id: 2, department: 'Âm nhạc', published: 0 },
+  ];
+  assert.equal(filterPublicTeachers(teachers, 'am_nhac').length, 1);
+
+  // T-08: Missing or disabled tuition shows contact label
+  assert.equal(formatTuitionDisplay({ tuition: null }), 'Liên hệ để biết học phí');
+  assert.equal(formatTuitionDisplay({ price: 4800000, show_tuition: 0 }), 'Liên hệ để biết học phí');
+  assert.match(formatTuitionDisplay({ tuition: 3000000, show_tuition: 1 }), /3\.000\.000/);
+
+  // T-09: Past intake dates are hidden
+  const intakes = [
+    { id: 1, title: 'Old', divisionId: 'am_nhac', startDate: '2026-10-01', published: 1 },
+    { id: 2, title: 'Upcoming', divisionId: 'am_nhac', startDate: '2026-12-15', published: 1 },
+  ];
+  assert.deepEqual(
+    filterActiveIntakes(intakes, 'all', '2026-11-27').map((i) => i.id),
+    [2]
+  );
+});
+
+test('3 absence cases (TH1 absent, TH2 excused makeup, TH3 excused_no_makeup), student history & teacher payroll +- export', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-ops-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const db = initDatabase(dbPath);
+  try {
+    const st = db.prepare('SELECT id FROM students LIMIT 1').get();
+    const t = db.prepare('SELECT id, rate_amount FROM teachers LIMIT 1').get();
+
+    // Create clean 4-session Mon/Wed enrollment starting 2026-11-02 -> base end 2026-11-11
+    const enrId = Number(
+      db.prepare(
+        `INSERT INTO enrollments (student_id, teacher_id, branch_id, department, subject, course_name, total_sessions, remaining_sessions, study_days, study_time, start_date, expected_end_date)
+         VALUES (?, ?, 1, 'Âm nhạc', 'Piano', 'Test 4 buổi', 4, 4, '2,4', '17:00-18:00', '2026-11-02', '2026-11-11')`
+      ).run(st.id, t.id).lastInsertRowid
+    );
+
+    // TH1: absent -> counts as 1 used session, expected_end_date stays 2026-11-11
+    db.prepare("INSERT INTO attendance (enrollment_id, student_id, teacher_id, session_date, status) VALUES (?, ?, ?, '2026-11-02', 'absent')").run(enrId, st.id, t.id);
+    let enr = recalculateEnrollment(db, enrId);
+    assert.equal(enr.used_sessions, 1);
+    assert.equal(enr.expected_end_date, '2026-11-11');
+
+    // TH3: excused_no_makeup -> counts as 1 used session & excused, expected_end_date does NOT shift
+    db.prepare("INSERT INTO attendance (enrollment_id, student_id, teacher_id, session_date, status) VALUES (?, ?, ?, '2026-11-04', 'excused_no_makeup')").run(enrId, st.id, t.id);
+    enr = recalculateEnrollment(db, enrId);
+    assert.equal(enr.used_sessions, 2);
+    assert.equal(enr.excused_sessions, 1);
+    assert.equal(enr.expected_end_date, '2026-11-11');
+
+    // TH2: excused with makeup -> does NOT consume used_sessions, extends expected_end_date to 2026-11-16 until compensated by makeup
+    db.prepare(
+      "INSERT INTO attendance (enrollment_id, student_id, teacher_id, session_date, status, makeup_mode, makeup_date, makeup_deadline) VALUES (?, ?, ?, '2026-11-09', 'excused', 'center_scheduled', '2026-11-14', '2026-11-20')"
+    ).run(enrId, st.id, t.id);
+    enr = recalculateEnrollment(db, enrId);
+    assert.equal(enr.used_sessions, 2);
+    assert.equal(enr.expected_end_date, '2026-11-16');
+
+    // Complete makeup + 1 present session for payroll in 2026-11
+    db.prepare("INSERT INTO attendance (enrollment_id, student_id, teacher_id, session_date, status) VALUES (?, ?, ?, '2026-11-14', 'makeup')").run(enrId, st.id, t.id);
+    enr = recalculateEnrollment(db, enrId);
+    assert.equal(enr.used_sessions, 3);
+    assert.equal(enr.expected_end_date, '2026-11-11');
+
+    // Student history log
+    logStudentHistory(db, { studentId: st.id, enrollmentId: enrId, changeType: 'Đổi ca/ngày', title: 'Đổi lịch test', detail: '17:00 -> 18:00' });
+    assert.equal(db.prepare('SELECT COUNT(*) as c FROM student_history WHERE student_id = ?').get(st.id).c, 1);
+
+    // Teacher salary adjustments (+-) & Python Excel payroll workbook export
+    db.prepare("INSERT INTO teacher_salary_adjustments (teacher_id, month_ym, adj_type, title, amount) VALUES (?, '2026-11', 'bonus', 'Thưởng dạy tốt', 200000)").run(t.id);
+    db.prepare("INSERT INTO teacher_salary_adjustments (teacher_id, month_ym, adj_type, title, amount) VALUES (?, '2026-11', 'deduction', 'Tạm ứng', 50000)").run(t.id);
+    const payroll = computeTeacherPayroll(db, '2026-11');
+    const teacherRow = payroll.find((x) => x.id === t.id);
+    assert.equal(teacherRow.bonus_total, 200000);
+    assert.equal(teacherRow.deduction_total, 50000);
+    assert.equal(teacherRow.estimated_pay, teacherRow.base_pay + 200000 - 50000);
+
+    const payrollOut = path.join(tmpDir, 'payroll.xlsx');
+    execFileSync('python', ['scripts/excel_tools.py', 'payroll', payrollOut, dbPath, '2026-11']);
+    assert.equal(fs.existsSync(payrollOut), true);
+    const wb = XLSX.read(fs.readFileSync(payrollOut), { type: 'buffer' });
+    assert.ok(wb.SheetNames.includes('TỔNG HỢP LƯƠNG GV'));
+    assert.ok(wb.SheetNames.length >= 2);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Teacher progress notes require Giáo vụ approval before appearing on Parent Portal', () => {
+  assert.equal(ROLE_PERMISSIONS.teacher.canApproveReviews, false);
+  assert.equal(ROLE_PERMISSIONS.staff.canApproveReviews, true);
+  assert.equal(ROLE_PERMISSIONS.admin.canApproveReviews, true);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-reviews-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const db = initDatabase(dbPath);
+  try {
+    const st = db.prepare("SELECT id FROM students WHERE code = 'HV001'").get();
+    const enr = db.prepare('SELECT id, teacher_id FROM enrollments WHERE student_id = ? LIMIT 1').get(st.id);
+    const giaovu = db.prepare("SELECT id FROM users WHERE username = 'giaovu'").get();
+
+    // Teacher inserts a new review -> defaults to 'pending' (not visible to parent)
+    const noteId = Number(
+      db
+        .prepare(
+          `INSERT INTO progress_notes (student_id, enrollment_id, teacher_id, note_date, note_type, comment)
+           VALUES (?, ?, ?, '2026-12-04', 'Định kỳ', 'Nhận xét chờ duyệt test')`
+        )
+        .run(st.id, enr.id, enr.teacher_id).lastInsertRowid
+    );
+    const created = db.prepare('SELECT * FROM progress_notes WHERE id = ?').get(noteId);
+    assert.equal(created.approval_status, 'pending');
+
+    const parentVisibleBefore = db
+      .prepare("SELECT id FROM progress_notes WHERE student_id = ? AND COALESCE(approval_status, 'approved') = 'approved'")
+      .all(st.id)
+      .map((r) => r.id);
+    assert.equal(parentVisibleBefore.includes(noteId), false);
+
+    // Giáo vụ rejects with feedback -> still hidden from parent
+    db.prepare("UPDATE progress_notes SET approval_status = 'rejected', reviewed_by = ?, review_note = 'Cần ghi rõ bài tập' WHERE id = ?").run(giaovu.id, noteId);
+    const parentVisibleRejected = db
+      .prepare("SELECT id FROM progress_notes WHERE student_id = ? AND COALESCE(approval_status, 'approved') = 'approved'")
+      .all(st.id)
+      .map((r) => r.id);
+    assert.equal(parentVisibleRejected.includes(noteId), false);
+
+    // Giáo vụ approves -> visible to parent
+    db.prepare("UPDATE progress_notes SET approval_status = 'approved', reviewed_by = ?, review_note = '' WHERE id = ?").run(giaovu.id, noteId);
+    const parentVisibleAfter = db
+      .prepare("SELECT id FROM progress_notes WHERE student_id = ? AND COALESCE(approval_status, 'approved') = 'approved'")
+      .all(st.id)
+      .map((r) => r.id);
+    assert.equal(parentVisibleAfter.includes(noteId), true);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Fail-closed teacher scoping, ownership helpers, and admin permissions', () => {
+  assert.equal(ROLE_PERMISSIONS.admin.canAddStudentNotes, true);
+  assert.equal(getTeacherScopeId({ role: 'admin', teacher_id: null }), null);
+  assert.equal(getTeacherScopeId({ role: 'staff', teacher_id: null }), null);
+  assert.equal(getTeacherScopeId({ role: 'teacher', teacher_id: null }), -1);
+  assert.equal(getTeacherScopeId({ role: 'teacher', teacher_id: 2 }), 2);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-scope-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const db = initDatabase(dbPath);
+  try {
+    const t1 = db.prepare("SELECT id FROM teachers WHERE short_name = 'Sr Hà'").get();
+    const t2 = db.prepare("SELECT id FROM teachers WHERE short_name = 'Sr Mỹ Anh'").get();
+    const enrT1 = db.prepare('SELECT id, student_id FROM enrollments WHERE teacher_id = ? LIMIT 1').get(t1.id);
+    assert.ok(enrT1);
+
+    assert.equal(teacherOwnsEnrollment(db, t1.id, enrT1.id), true);
+    assert.equal(teacherOwnsEnrollment(db, t2.id, enrT1.id), false);
+    assert.equal(teacherTeachesStudent(db, t1.id, enrT1.student_id), true);
+    assert.equal(teacherTeachesStudent(db, -1, enrT1.student_id), false);
+
+    // Teacher without teacher_id gets 0 students (fail-closed)
+    const brokenTeacherList = getEnrichedStudentsForUser(db, { role: 'teacher', teacher_id: null, department_scope: 'Âm nhạc' });
+    assert.equal(brokenTeacherList.length, 0);
+
+    // Valid teacher only sees their own students and NO personal contact, portal links, or financial figures
+    assert.equal(ROLE_PERMISSIONS.teacher.canManageMakeup, false);
+    assert.equal(ROLE_PERMISSIONS.teacher.canViewStudentContact, false);
+    assert.equal(ROLE_PERMISSIONS.teacher.canAddStudentNotes, false);
+    const t1Students = getEnrichedStudentsForUser(db, { role: 'teacher', teacher_id: t1.id, department_scope: 'Âm nhạc' });
+    assert.ok(t1Students.length >= 1);
+    for (const s of t1Students) {
+      assert.equal(s.debt_balance, null);
+      assert.equal(s.total_billed, null);
+      assert.equal(s.parent_name, null);
+      assert.equal(s.parent_phone, null);
+      assert.equal(s.portal_token, null);
+      assert.equal(s.dob, null);
+      assert.equal(s.birth_year, null);
+      assert.equal(s.gender, null);
+      assert.equal(s.religion, null);
+      assert.equal(s.notes, null);
+      assert.ok(s.enrollments.every((e) => Number(e.teacher_id) === Number(t1.id)));
+      assert.ok(s.enrollments.every((e) => e.tuition_fee === null && e.final_fee === null));
+    }
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Highlighted student filters, sorting, and exact matching Excel export', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-filter-export-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const db = initDatabase(dbPath);
+  try {
+    const admin = { role: 'admin', department_scope: 'all', teacher_id: null };
+    const allStudents = getEnrichedStudentsForUser(db, admin);
+    assert.ok(allStudents.length >= 3);
+
+    const opts = extractStudentFilterOptions(allStudents);
+    assert.ok(opts.subjects.length >= 1);
+    assert.ok(opts.genders.length >= 1);
+    assert.ok(opts.teachers.length >= 1);
+
+    // Filter by subject = Piano, sort by remaining ascending
+    const filtered = applyStudentFiltersAndSort(allStudents, {
+      subject: 'Piano',
+      sort_by: 'remaining',
+      sort_dir: 'asc',
+    });
+    assert.ok(filtered.length >= 1);
+    for (let i = 1; i < filtered.length; i++) {
+      const prevRem = filtered[i - 1].enrollments[0]?.remaining_sessions ?? 9999;
+      const curRem = filtered[i].enrollments[0]?.remaining_sessions ?? 9999;
+      assert.ok(prevRem <= curRem);
+    }
+
+    // Export exact filtered & sorted view to Excel and verify 1-to-1 match
+    const buf = buildFilteredStudentsExcelBuffer(filtered);
+    const wb = XLSX.read(buf, { type: 'buffer' });
+    assert.ok(wb.SheetNames.includes('DS HOC VIEN'));
+    const exportedRows = XLSX.utils.sheet_to_json(wb.Sheets['DS HOC VIEN']);
+    assert.equal(exportedRows.length, filtered.length);
+    assert.equal(exportedRows[0]['MÃ HV'], filtered[0].code);
+    assert.equal(exportedRows[0]['HỌ VÀ TÊN HV'], filtered[0].full_name);
+    assert.ok('NĂM SINH' in exportedRows[0]);
+    assert.ok('GIỚI TÍNH' in exportedRows[0]);
+    assert.ok('TÔN GIÁO' in exportedRows[0]);
+    assert.ok('BỘ MÔN' in exportedRows[0]);
+    assert.ok('HÌNH THỨC' in exportedRows[0]);
+    assert.ok('TRÌNH ĐỘ' in exportedRows[0]);
+    assert.ok('GIÁO TRÌNH' in exportedRows[0]);
+    assert.ok('GIÁO VIÊN' in exportedRows[0]);
+    assert.ok('NGÀY HỌC' in exportedRows[0]);
+    assert.ok('GIẢM HP' in exportedRows[0]);
+    assert.ok('SỐ BUỔI CÒN LẠI' in exportedRows[0]);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('TH2 makeup auto-marks makeup_completed and conflict checker detects student self-overlap', () => {
+  // Student self-overlap conflict even with different teacher & room
+  const conflicts = findScheduleConflicts(
+    [
+      {
+        id: 1,
+        status: 'Đang học',
+        student_id: 99,
+        student_name: 'Tâm An',
+        course_name: 'Piano 2HV',
+        class_format: '2HV',
+        study_days: '2,4',
+        study_time: '17:00-17:45',
+        teacher_id: 2,
+        room: 'Phòng Piano 1',
+      },
+    ],
+    {
+      student_id: 99,
+      teacher_id: 1,
+      room: 'Phòng Piano 2',
+      study_days: '2,4',
+      study_time: '17:00-17:30',
+    }
+  );
+  assert.equal(conflicts.length, 1);
+  assert.equal(conflicts[0].sameStudent, true);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-makeup-sync-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const db = initDatabase(dbPath);
+  try {
+    const st = db.prepare('SELECT id FROM students LIMIT 1').get();
+    const t = db.prepare('SELECT id FROM teachers LIMIT 1').get();
+    const enrId = Number(
+      db.prepare(
+        `INSERT INTO enrollments (student_id, teacher_id, branch_id, department, subject, course_name, total_sessions, remaining_sessions, study_days, study_time, start_date, expected_end_date)
+         VALUES (?, ?, 1, 'Âm nhạc', 'Piano', 'Test Makeup Sync', 4, 4, '2,4', '18:00-19:00', '2026-12-01', '2026-12-14')`
+      ).run(st.id, t.id).lastInsertRowid
+    );
+
+    db.prepare("INSERT INTO attendance (enrollment_id, student_id, teacher_id, session_date, status, makeup_mode) VALUES (?, ?, ?, '2026-12-02', 'excused', 'in_course')").run(enrId, st.id, t.id);
+    recalculateEnrollment(db, enrId);
+    const before = db.prepare("SELECT makeup_completed FROM attendance WHERE enrollment_id = ? AND status = 'excused'").get(enrId);
+    assert.equal(before.makeup_completed, 0);
+
+    db.prepare("INSERT INTO attendance (enrollment_id, student_id, teacher_id, session_date, status) VALUES (?, ?, ?, '2026-12-05', 'makeup')").run(enrId, st.id, t.id);
+    recalculateEnrollment(db, enrId);
+    const after = db.prepare("SELECT makeup_completed FROM attendance WHERE enrollment_id = ? AND status = 'excused'").get(enrId);
+    assert.equal(after.makeup_completed, 1);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Way-B shift payroll groups 2HV shifts, supports flexible TH1 toggle, and flags early checkout', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-wayb-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const db = initDatabase(dbPath);
+  try {
+    const tId = Number(
+      db
+        .prepare(
+          `INSERT INTO teachers (full_name, short_name, department, subjects, pay_type, rate_amount, rate_2hv, rate_group, branch_id)
+           VALUES ('GV Test Way B', 'GV WayB', 'Âm nhạc', 'Piano', 'per_session', 80000, 100000, 120000, 1)`
+        )
+        .run().lastInsertRowid
+    );
+    const stRows = db.prepare('SELECT id FROM students ORDER BY id ASC LIMIT 3').all();
+    const [sA, sB, sC] = stRows.map((x) => x.id);
+
+    // Shift 1 (2HV, 17:00-17:45): 2 students attending together
+    const e2hv1 = Number(
+      db.prepare(
+        `INSERT INTO enrollments (student_id, teacher_id, branch_id, department, subject, class_format, course_name, total_sessions, remaining_sessions, study_days, study_time, start_date, expected_end_date)
+         VALUES (?, ?, 1, 'Âm nhạc', 'Piano', '2HV', 'Piano 2HV', 12, 12, '2,4', '17:00-17:45', '2026-12-01', '2027-01-30')`
+      ).run(sA, tId).lastInsertRowid
+    );
+    const e2hv2 = Number(
+      db.prepare(
+        `INSERT INTO enrollments (student_id, teacher_id, branch_id, department, subject, class_format, course_name, total_sessions, remaining_sessions, study_days, study_time, start_date, expected_end_date)
+         VALUES (?, ?, 1, 'Âm nhạc', 'Piano', '2HV', 'Piano 2HV', 12, 12, '2,4', '17:00-17:45', '2026-12-01', '2027-01-30')`
+      ).run(sB, tId).lastInsertRowid
+    );
+    // Shift 2 (1-1, 17:45-18:30): 1 student attending
+    const e1on1 = Number(
+      db.prepare(
+        `INSERT INTO enrollments (student_id, teacher_id, branch_id, department, subject, class_format, course_name, total_sessions, remaining_sessions, study_days, study_time, start_date, expected_end_date)
+         VALUES (?, ?, 1, 'Âm nhạc', 'Piano', 'Cá nhân', 'Piano 1-1', 12, 12, '2,4', '17:45-18:30', '2026-12-01', '2027-01-30')`
+      ).run(sC, tId).lastInsertRowid
+    );
+
+    // Day 2026-12-07 (Monday): 2HV both present + 1-1 present => MUST be 2 shifts (100k + 80k = 180k), NOT 3!
+    db.prepare("INSERT INTO attendance (enrollment_id, student_id, teacher_id, session_date, study_time, status) VALUES (?, ?, ?, '2026-12-07', '17:00-17:45', 'present')").run(e2hv1, sA, tId);
+    db.prepare("INSERT INTO attendance (enrollment_id, student_id, teacher_id, session_date, study_time, status) VALUES (?, ?, ?, '2026-12-07', '17:00-17:45', 'present')").run(e2hv2, sB, tId);
+    db.prepare("INSERT INTO attendance (enrollment_id, student_id, teacher_id, session_date, study_time, status) VALUES (?, ?, ?, '2026-12-07', '17:45-18:30', 'present')").run(e1on1, sC, tId);
+
+    // Day 2026-12-09 (Wednesday): 1-1 student absent (TH1) with default global setting = 0 => not counted
+    db.prepare("INSERT INTO attendance (enrollment_id, student_id, teacher_id, session_date, study_time, status, count_teacher_pay) VALUES (?, ?, ?, '2026-12-09', '17:45-18:30', 'absent', NULL)").run(e1on1, sC, tId);
+
+    let row = computeTeacherPayroll(db, '2026-12').find((x) => x.id === tId);
+    assert.equal(row.sessions_month, 2);
+    assert.equal(row.shifts_2hv, 1);
+    assert.equal(row.shifts_1on1, 1);
+    assert.equal(row.base_pay, 180000);
+
+    // Turn ON global TH1 flexible toggle -> now 2026-12-09 TH1 absent counts as 1 extra 1-1 shift (+80k = 260k)
+    db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('pay_teacher_on_absent_th1', '1')").run();
+    row = computeTeacherPayroll(db, '2026-12').find((x) => x.id === tId);
+    assert.equal(row.sessions_month, 3);
+    assert.equal(row.base_pay, 260000);
+
+    // Override that specific session to count_teacher_pay = 0 -> back to 2 shifts (180k)
+    db.prepare("UPDATE attendance SET count_teacher_pay = 0 WHERE enrollment_id = ? AND session_date = '2026-12-09'").run(e1on1);
+    row = computeTeacherPayroll(db, '2026-12').find((x) => x.id === tId);
+    assert.equal(row.sessions_month, 2);
+    assert.equal(row.base_pay, 180000);
+
+    // Early checkout check: teacher leaves at 17:55 when schedule runs 17:00-18:30 -> flagged 35 min early
+    const [enriched] = enrichCheckinsWithShiftStatus(db, [
+      { id: 1, teacher_id: tId, checkin_date: '2026-12-07', checkin_time: '16:55', checkout_time: '17:55' },
+    ]);
+    assert.equal(enriched.early_leave_minutes, 35);
+    assert.equal(enriched.shift_status_level, 'danger');
+    assert.match(enriched.shift_status, /Về sớm 35p/);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Admin dynamic feature-lock permissions keep Admin full control and apply role/user locks', () => {
+  // Admin cannot be locked out even if overrides try
+  const adminPerms = resolveEffectivePermissions(
+    'admin',
+    { admin: { canManageFinance: false, canManageUsers: false } },
+    { canManageUsers: false }
+  );
+  assert.equal(adminPerms.canManageUsers, true);
+  assert.equal(adminPerms.canManageFinance, true);
+  assert.equal(adminPerms.canManageStudents, true);
+
+  // Staff inherits defaults (full data entry) unless Admin locks a feature
+  const staffDefault = resolveEffectivePermissions('staff', {});
+  assert.equal(staffDefault.canManageStudents, true);
+  assert.equal(staffDefault.canManageFinance, true);
+  assert.equal(staffDefault.canManageLeads, true);
+  assert.equal(staffDefault.canManageUsers, false);
+
+  // Admin locks finance at role level, then overrides export off for a specific staff account
+  const staffLocked = resolveEffectivePermissions(
+    'staff',
+    { staff: { canManageFinance: false, canManageUsers: true } },
+    { canExport: false }
+  );
+  assert.equal(staffLocked.canManageFinance, false);
+  assert.equal(staffLocked.canExport, false);
+  assert.equal(staffLocked.canManageStudents, true);
+  // Non-admin can NEVER gain canManageUsers
+  assert.equal(staffLocked.canManageUsers, false);
+});
+
+test('nextCode picks true max numeric suffix per prefix and never collides on out-of-order rows', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-nextcode-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const db = initDatabase(dbPath);
+  try {
+    const st = db.prepare('SELECT id FROM students LIMIT 1').get();
+    db.prepare('DELETE FROM invoices').run();
+    // Insert out-of-order HP invoices + mixed GT prefix (exactly the scenario that used to trigger UNIQUE 500)
+    db.prepare("INSERT INTO invoices (invoice_no, student_id, title, total_amount) VALUES ('HP-2026-001', ?, 'A', 1000)").run(st.id);
+    db.prepare("INSERT INTO invoices (invoice_no, student_id, title, total_amount) VALUES ('HP-2026-003', ?, 'B', 1000)").run(st.id);
+    db.prepare("INSERT INTO invoices (invoice_no, student_id, title, total_amount) VALUES ('HP-2026-004', ?, 'C', 1000)").run(st.id);
+    db.prepare("INSERT INTO invoices (invoice_no, student_id, title, total_amount) VALUES ('HP-2026-002', ?, 'D', 1000)").run(st.id);
+    db.prepare("INSERT INTO invoices (invoice_no, student_id, title, total_amount) VALUES ('GT-2026-001', ?, 'E', 1000)").run(st.id);
+
+    assert.equal(nextCode(db, 'invoices', 'invoice_no', 'HP-2026-'), 'HP-2026-005');
+    assert.equal(nextCode(db, 'invoices', 'invoice_no', 'GT-2026-'), 'GT-2026-002');
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('competitions_certificates text field syncs to Teacher and Parent Portal while keeping teacher privacy intact', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-awards-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const prevEnv = process.env.CENTER_DB_PATH;
+  process.env.CENTER_DB_PATH = dbPath;
+  closeDb();
+  const db = initDatabase(dbPath);
+  try {
+    const st = db.prepare("SELECT id, portal_token FROM students WHERE code = 'HV001'").get();
+    const enr = db.prepare('SELECT teacher_id FROM enrollments WHERE student_id = ? LIMIT 1').get(st.id);
+    const sampleText = '- Giải Nhì Piano Happy Days 2026\n- Chứng chỉ LCM Grade 2 (Merit)';
+    db.prepare('UPDATE students SET competitions_certificates = ? WHERE id = ?').run(sampleText, st.id);
+
+    // Teacher sees competitions_certificates but still cannot see private contact fields
+    const teacherList = getEnrichedStudentsForUser(db, { role: 'teacher', teacher_id: enr.teacher_id });
+    const row = teacherList.find((x) => x.id === st.id);
+    assert.ok(row);
+    assert.equal(row.competitions_certificates, sampleText);
+    assert.equal(row.parent_phone, null);
+    assert.equal(row.portal_token, null);
+
+    // Parent portal sees competitions_certificates
+    const portal = getParentPortalData(st.portal_token);
+    assert.ok(portal);
+    assert.equal(portal.student.competitions_certificates, sampleText);
+  } finally {
+    closeDb();
+    db.close();
+    if (prevEnv === undefined) delete process.env.CENTER_DB_PATH;
+    else process.env.CENTER_DB_PATH = prevEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

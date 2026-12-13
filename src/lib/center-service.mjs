@@ -1,0 +1,1568 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { cookies } from 'next/headers.js';
+import * as XLSX from 'xlsx';
+import {
+  PERMISSION_CATALOG,
+  ROLE_PERMISSIONS,
+  createSessionToken,
+  generatePortalToken,
+  hashPassword,
+  resolveEffectivePermissions,
+  verifyPassword,
+  verifySessionToken,
+} from '../../lib/auth.mjs';
+import { initDatabase, recalculateAllActiveEnrollments, recalculateEnrollment } from '../../lib/db.mjs';
+import { generateQrSvg } from '../../lib/qr.mjs';
+import {
+  addDays,
+  calculateCourseSchedule,
+  daysBetweenISO,
+  findScheduleConflicts,
+  parseISODate,
+  parseStudyDays,
+  parseTimeRangeMinutes,
+  toISODate,
+} from '../../lib/schedule.mjs';
+import { SUPPORTED_BANKS, buildVietQrPayload } from '../../lib/vietqr.mjs';
+import { calculateDistanceMeters, evaluateCheckinGps } from '../../lib/geo.mjs';
+import { applyStudentFiltersAndSort, getPrimaryEnrollment } from './student-view.mjs';
+
+export {
+  PERMISSION_CATALOG,
+  ROLE_PERMISSIONS,
+  SUPPORTED_BANKS,
+  buildVietQrPayload,
+  calculateCourseSchedule,
+  calculateDistanceMeters,
+  createSessionToken,
+  evaluateCheckinGps,
+  generatePortalToken,
+  generateQrSvg,
+  hashPassword,
+  recalculateAllActiveEnrollments,
+  recalculateEnrollment,
+  resolveEffectivePermissions,
+  verifyPassword,
+};
+
+function resolveDbPath() {
+  return process.env.CENTER_DB_PATH || path.join(process.cwd(), 'data', 'center.sqlite');
+}
+
+const globalForDb = globalThis;
+
+export function getDb() {
+  const dbPath = resolveDbPath();
+  if (!globalForDb.__happyDaysDb || globalForDb.__happyDaysDbPath !== dbPath) {
+    if (globalForDb.__happyDaysDb) {
+      try {
+        globalForDb.__happyDaysDb.close();
+      } catch {
+        // ignore close error
+      }
+    }
+    globalForDb.__happyDaysDb = initDatabase(dbPath);
+    globalForDb.__happyDaysDbPath = dbPath;
+  }
+  return globalForDb.__happyDaysDb;
+}
+
+export function closeDb() {
+  if (globalForDb.__happyDaysDb) {
+    try {
+      globalForDb.__happyDaysDb.close();
+    } catch {
+      // ignore
+    }
+    globalForDb.__happyDaysDb = null;
+    globalForDb.__happyDaysDbPath = null;
+  }
+}
+
+export function todayISO() {
+  return toISODate(new Date());
+}
+
+export function nowTimeHM() {
+  const d = new Date();
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+export function getSettingsMap(db = getDb()) {
+  const rows = db.prepare('SELECT key, value FROM settings').all();
+  const map = {};
+  for (const r of rows) map[r.key] = r.value;
+  return map;
+}
+
+export function getEffectiveDept(user) {
+  if (!user || user.role === 'admin') return null;
+  if (!user.department_scope || user.department_scope === 'all') return null;
+  return user.department_scope;
+}
+
+export function getTeacherScopeId(user) {
+  if (!user || user.role !== 'teacher') return null;
+  return user.teacher_id ? Number(user.teacher_id) : -1;
+}
+
+export function teacherTeachesStudent(db, teacherId, studentId) {
+  if (!teacherId || Number(teacherId) <= 0 || !studentId) return false;
+  const row = db
+    .prepare('SELECT 1 as ok FROM enrollments WHERE teacher_id = ? AND student_id = ? LIMIT 1')
+    .get(Number(teacherId), Number(studentId));
+  return Boolean(row);
+}
+
+export function teacherOwnsEnrollment(db, teacherId, enrollmentId) {
+  if (!teacherId || Number(teacherId) <= 0 || !enrollmentId) return false;
+  const row = db
+    .prepare('SELECT 1 as ok FROM enrollments WHERE id = ? AND teacher_id = ? LIMIT 1')
+    .get(Number(enrollmentId), Number(teacherId));
+  return Boolean(row);
+}
+
+export function currentYear() {
+  return String(new Date().getFullYear());
+}
+
+export function getRolePermissionOverrides(db = getDb()) {
+  const row = db.prepare("SELECT value FROM settings WHERE key = 'role_permissions_override'").get();
+  if (!row || !row.value) return {};
+  try {
+    const parsed = JSON.parse(row.value);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function parseUserPermissionsOverride(rawJson) {
+  if (!rawJson) return null;
+  try {
+    const parsed = JSON.parse(rawJson);
+    return parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getSessionUser(req) {
+  const db = getDb();
+  let token = '';
+  if (req) {
+    const authHeader = req.headers.get('authorization') || '';
+    if (authHeader.startsWith('Bearer ')) token = authHeader.slice(7).trim();
+  }
+  if (!token) {
+    const cookieStore = await cookies();
+    token = cookieStore.get('hd_session')?.value || '';
+  }
+  const payload = verifySessionToken(token);
+  if (!payload) return null;
+  const user = db
+    .prepare('SELECT id, username, full_name, role, department_scope, teacher_id, active, permissions_json FROM users WHERE id = ?')
+    .get(payload.id);
+  if (!user || !user.active) return null;
+  const roleOverrides = getRolePermissionOverrides(db);
+  const userOverrides = parseUserPermissionsOverride(user.permissions_json);
+  const permissions = resolveEffectivePermissions(user.role, roleOverrides, userOverrides);
+  return {
+    id: user.id,
+    username: user.username,
+    full_name: user.full_name,
+    role: user.role,
+    department_scope: user.role === 'admin' ? 'all' : (user.department_scope || 'all'),
+    teacher_id: user.teacher_id,
+    active: user.active,
+    permissions,
+  };
+}
+
+export async function requireApiUser(req, permKey = null) {
+  const user = await getSessionUser(req);
+  if (!user) {
+    return { error: Response.json({ error: 'Vui lòng đăng nhập để tiếp tục' }, { status: 401 }) };
+  }
+  if (permKey && user.role !== 'admin' && !(user.permissions && user.permissions[permKey])) {
+    return { error: Response.json({ error: 'Bạn không có quyền thực hiện thao tác này' }, { status: 403 }) };
+  }
+  return { user };
+}
+
+export function nextCode(db, table, col, prefix) {
+  const rows = db.prepare(`SELECT ${col} as code FROM ${table} WHERE ${col} LIKE ?`).all(`${prefix}%`);
+  let maxNum = 0;
+  const existing = new Set();
+  for (const r of rows) {
+    const code = String(r.code || '');
+    existing.add(code);
+    if (code.startsWith(prefix)) {
+      const suffix = code.slice(prefix.length);
+      if (/^\d+$/.test(suffix)) {
+        const n = Number(suffix);
+        if (n > maxNum) maxNum = n;
+      }
+    }
+  }
+  let num = maxNum + 1;
+  let candidate = `${prefix}${String(num).padStart(3, '0')}`;
+  while (existing.has(candidate)) {
+    num += 1;
+    candidate = `${prefix}${String(num).padStart(3, '0')}`;
+  }
+  return candidate;
+}
+
+export function getScheduleEvents(fromISO, toISO, filters = {}, db = getDb()) {
+  const start = parseISODate(fromISO);
+  const end = parseISODate(toISO);
+  if (!start || !end) return [];
+
+  const holidays = db.prepare('SELECT * FROM holidays').all();
+  const holidayByDate = new Map();
+  for (const h of holidays) holidayByDate.set(h.holiday_date, h);
+
+  let sql = `
+    SELECT e.*, s.full_name as student_name, s.short_name as student_short_name,
+           s.parent_phone, s.portal_token, t.short_name as teacher_name, b.name as branch_name
+    FROM enrollments e
+    JOIN students s ON s.id = e.student_id
+    LEFT JOIN teachers t ON t.id = e.teacher_id
+    LEFT JOIN branches b ON b.id = e.branch_id
+    WHERE e.status IN ('Đang học', 'Hoàn thành')
+  `;
+  const params = [];
+  if (filters.teacherId) {
+    sql += ' AND e.teacher_id = ?';
+    params.push(Number(filters.teacherId));
+  }
+  if (filters.branchId) {
+    sql += ' AND e.branch_id = ?';
+    params.push(Number(filters.branchId));
+  }
+  if (filters.department) {
+    sql += ' AND e.department = ?';
+    params.push(filters.department);
+  }
+
+  const enrollments = db.prepare(sql).all(...params);
+  const attRows = db
+    .prepare(
+      `SELECT a.*, t.short_name as att_teacher_name
+       FROM attendance a
+       LEFT JOIN teachers t ON t.id = a.teacher_id
+       WHERE a.session_date BETWEEN ? AND ?`
+    )
+    .all(fromISO, toISO);
+  const attMap = new Map();
+  for (const a of attRows) attMap.set(`${a.enrollment_id}_${a.session_date}`, a);
+
+  const events = [];
+  const seenKeys = new Set();
+
+  for (const enr of enrollments) {
+    const jsDays = parseStudyDays(enr.study_days);
+    let cur = new Date(start.getTime());
+    let guard = 0;
+    while (cur <= end && guard < 400) {
+      const iso = toISODate(cur);
+      const key = `${enr.id}_${iso}`;
+      const holiday = holidayByDate.get(iso);
+      const att = attMap.get(key);
+
+      if (att) {
+        events.push({
+          enrollment_id: enr.id,
+          student_id: enr.student_id,
+          student_name: enr.student_name,
+          student_short_name: enr.student_short_name,
+          portal_token: enr.portal_token,
+          teacher_id: att.teacher_id || enr.teacher_id,
+          teacher_name: att.att_teacher_name || enr.teacher_name || 'Chưa phân công',
+          is_substitute: Boolean(att.teacher_id && enr.teacher_id && Number(att.teacher_id) !== Number(enr.teacher_id)),
+          branch_id: enr.branch_id,
+          branch_name: enr.branch_name || '',
+          department: enr.department,
+          subject: enr.subject,
+          class_format: enr.class_format,
+          course_name: enr.course_name,
+          session_date: iso,
+          study_time: att.study_time || enr.study_time,
+          room: enr.room,
+          remaining_sessions: enr.remaining_sessions,
+          total_sessions: enr.total_sessions,
+          used_sessions: enr.used_sessions,
+          attendance_status: att.status,
+          attendance_note: att.note,
+          count_teacher_pay: att.count_teacher_pay === null || att.count_teacher_pay === undefined ? null : Boolean(att.count_teacher_pay),
+          makeup_mode: att.makeup_mode || '',
+          makeup_date: att.makeup_date || '',
+          makeup_deadline: att.makeup_deadline || '',
+          makeup_completed: Boolean(att.makeup_completed),
+        });
+        seenKeys.add(key);
+      } else if (
+        enr.status === 'Đang học' &&
+        jsDays.includes(cur.getDay()) &&
+        iso >= enr.start_date &&
+        iso <= enr.expected_end_date &&
+        !(holiday && (!holiday.branch_id || holiday.branch_id === enr.branch_id))
+      ) {
+        events.push({
+          enrollment_id: enr.id,
+          student_id: enr.student_id,
+          student_name: enr.student_name,
+          student_short_name: enr.student_short_name,
+          portal_token: enr.portal_token,
+          teacher_id: enr.teacher_id,
+          teacher_name: enr.teacher_name || 'Chưa phân công',
+          branch_id: enr.branch_id,
+          branch_name: enr.branch_name || '',
+          department: enr.department,
+          subject: enr.subject,
+          class_format: enr.class_format,
+          course_name: enr.course_name,
+          session_date: iso,
+          study_time: enr.study_time,
+          room: enr.room,
+          remaining_sessions: enr.remaining_sessions,
+          total_sessions: enr.total_sessions,
+          used_sessions: enr.used_sessions,
+          attendance_status: 'pending',
+          attendance_note: '',
+          makeup_mode: '',
+          makeup_date: '',
+          makeup_deadline: '',
+          makeup_completed: false,
+        });
+        seenKeys.add(key);
+      }
+      cur = addDays(cur, 1);
+      guard += 1;
+    }
+  }
+
+  for (const a of attRows) {
+    const key = `${a.enrollment_id}_${a.session_date}`;
+    if (seenKeys.has(key)) continue;
+    const enr = enrollments.find((e) => e.id === a.enrollment_id);
+    if (!enr) continue;
+    events.push({
+      enrollment_id: enr.id,
+      student_id: enr.student_id,
+      student_name: enr.student_name,
+      student_short_name: enr.student_short_name,
+      teacher_id: enr.teacher_id,
+      teacher_name: enr.teacher_name || 'Chưa phân công',
+      branch_id: enr.branch_id,
+      branch_name: enr.branch_name || '',
+      department: enr.department,
+      subject: enr.subject,
+      class_format: enr.class_format,
+      course_name: enr.course_name,
+      session_date: a.session_date,
+      study_time: a.study_time || enr.study_time,
+      room: enr.room,
+      remaining_sessions: enr.remaining_sessions,
+      total_sessions: enr.total_sessions,
+      used_sessions: enr.used_sessions,
+      attendance_status: a.status,
+      attendance_note: a.note,
+    });
+  }
+
+  events.sort((a, b) => a.session_date.localeCompare(b.session_date) || a.study_time.localeCompare(b.study_time));
+  return events;
+}
+
+export function getDashboardData(user, requestedDept = '') {
+  const db = getDb();
+  const today = todayISO();
+  const teacherFilter = getTeacherScopeId(user);
+  const forcedDept = getEffectiveDept(user);
+  const deptFilter = forcedDept || (requestedDept === 'Âm nhạc' || requestedDept === 'Tiếng Anh' ? requestedDept : null);
+
+  let activeEnrollmentsSql = `
+    SELECT e.*, s.full_name as student_name, s.short_name as student_short_name, s.parent_name, s.parent_phone, s.portal_token,
+           t.short_name as teacher_name, b.name as branch_name
+    FROM enrollments e
+    JOIN students s ON s.id = e.student_id
+    LEFT JOIN teachers t ON t.id = e.teacher_id
+    LEFT JOIN branches b ON b.id = e.branch_id
+    WHERE e.status = 'Đang học'
+  `;
+  const params = [];
+  if (teacherFilter) {
+    activeEnrollmentsSql += ' AND e.teacher_id = ?';
+    params.push(teacherFilter);
+  }
+  if (deptFilter) {
+    activeEnrollmentsSql += ' AND e.department = ?';
+    params.push(deptFilter);
+  }
+
+  const activeEnrollments = db.prepare(activeEnrollmentsSql).all(...params);
+  const enrolledStudentIds = new Set(activeEnrollments.map((e) => e.student_id));
+  const totalProfileStudents =
+    deptFilter || teacherFilter
+      ? enrolledStudentIds.size
+      : db.prepare(`SELECT COUNT(*) as c FROM students WHERE status = 'Đang học'`).get().c;
+  const totalStudents = enrolledStudentIds.size;
+  const unenrolledStudentsCount = Math.max(0, totalProfileStudents - totalStudents);
+
+  const musicActive = activeEnrollments.filter((e) => e.department === 'Âm nhạc').length;
+  const englishActive = activeEnrollments.filter((e) => e.department === 'Tiếng Anh').length;
+
+  const isTeacher = user?.role === 'teacher';
+  const expiringAlerts = activeEnrollments
+    .map((e) => {
+      const base = { ...e, days_left: daysBetweenISO(today, e.expected_end_date) };
+      if (!isTeacher) return base;
+      return {
+        ...base,
+        parent_name: null,
+        parent_phone: null,
+        portal_token: null,
+        fee_per_session: null,
+        tuition_fee: null,
+        discount_amount: null,
+        final_fee: null,
+      };
+    })
+    .filter((e) => e.remaining_sessions <= 3 || (e.days_left !== null && e.days_left <= 5 && e.used_sessions > 0))
+    .sort((a, b) => a.remaining_sessions - b.remaining_sessions || (a.days_left ?? 99) - (b.days_left ?? 99));
+
+  const rawTodaySessions = getScheduleEvents(today, today, { teacherId: teacherFilter, department: deptFilter });
+  const todaySessions = isTeacher
+    ? rawTodaySessions.map((ev) => ({
+        ...ev,
+        portal_token: null,
+        makeup_mode: '',
+        makeup_date: '',
+        makeup_deadline: '',
+      }))
+    : rawTodaySessions;
+  const lowStockCurriculums = deptFilter
+    ? db.prepare('SELECT * FROM curriculums WHERE stock <= min_stock AND department = ? ORDER BY stock ASC').all(deptFilter)
+    : db.prepare('SELECT * FROM curriculums WHERE stock <= min_stock ORDER BY stock ASC').all();
+
+  const pendingReviewsCount = teacherFilter
+    ? db.prepare("SELECT COUNT(*) as c FROM progress_notes WHERE teacher_id = ? AND approval_status IN ('pending', 'rejected')").get(teacherFilter).c
+    : db.prepare("SELECT COUNT(*) as c FROM progress_notes WHERE approval_status = 'pending'").get().c;
+
+  const subjectStudentMap = new Map();
+  const subjectCourseMap = new Map();
+  for (const e of activeEnrollments) {
+    if (!subjectStudentMap.has(e.subject)) subjectStudentMap.set(e.subject, new Set());
+    subjectStudentMap.get(e.subject).add(e.student_id);
+    subjectCourseMap.set(e.subject, (subjectCourseMap.get(e.subject) || 0) + 1);
+  }
+  const subjectBreakdown = Array.from(subjectStudentMap.entries()).map(([subject, studentSet]) => ({
+    subject,
+    count: studentSet.size,
+    coursesCount: subjectCourseMap.get(subject) || studentSet.size,
+  }));
+
+  let financeSummary = null;
+  if (user.role === 'admin' || user.permissions.canManageFinance) {
+    const monthPrefix = today.slice(0, 7);
+    const invBaseSql = deptFilter
+      ? `SELECT i.*, s.full_name as student_name, s.parent_phone
+         FROM invoices i
+         JOIN students s ON s.id = i.student_id
+         LEFT JOIN enrollments e ON e.id = i.enrollment_id
+         WHERE i.status != 'Đã thanh toán' AND COALESCE(e.department, s.department) IN (?, 'Cả hai')
+         ORDER BY i.due_date ASC LIMIT 8`
+      : `SELECT i.*, s.full_name as student_name, s.parent_phone
+         FROM invoices i JOIN students s ON s.id = i.student_id
+         WHERE i.status != 'Đã thanh toán' ORDER BY i.due_date ASC LIMIT 8`;
+
+    const unpaidInvoices = deptFilter ? db.prepare(invBaseSql).all(deptFilter) : db.prepare(invBaseSql).all();
+
+    const monthPayments = db
+      .prepare(
+        `SELECT p.amount, COALESCE(e.department, 'Giáo trình / Khác') as department
+         FROM payments p
+         JOIN invoices i ON i.id = p.invoice_id
+         LEFT JOIN enrollments e ON e.id = i.enrollment_id
+         WHERE p.paid_date LIKE ?`
+      )
+      .all(`${monthPrefix}%`);
+
+    const filteredMonthPayments = deptFilter ? monthPayments.filter((p) => p.department === deptFilter) : monthPayments;
+    const walkinSales =
+      !deptFilter || deptFilter === 'Âm nhạc'
+        ? db
+            .prepare(
+              `SELECT COALESCE(SUM(total_amount), 0) as s
+               FROM curriculum_sales
+               WHERE invoice_id IS NULL AND sale_date LIKE ?`
+            )
+            .get(`${monthPrefix}%`).s
+        : 0;
+    const monthCollected = filteredMonthPayments.reduce((s, p) => s + p.amount, 0) + walkinSales;
+
+    const debtRows = deptFilter
+      ? db
+          .prepare(
+            `SELECT COALESCE(SUM(i.total_amount - i.paid_amount), 0) as s
+             FROM invoices i
+             JOIN students s ON s.id = i.student_id
+             LEFT JOIN enrollments e ON e.id = i.enrollment_id
+             WHERE i.status != 'Đã thanh toán' AND COALESCE(e.department, s.department) IN (?, 'Cả hai')`
+          )
+          .get(deptFilter).s
+      : db.prepare(`SELECT COALESCE(SUM(total_amount - paid_amount), 0) as s FROM invoices WHERE status != 'Đã thanh toán'`).get().s;
+
+    const musicRev = monthPayments.filter((p) => p.department === 'Âm nhạc').reduce((s, p) => s + p.amount, 0);
+    const englishRev = monthPayments.filter((p) => p.department === 'Tiếng Anh').reduce((s, p) => s + p.amount, 0);
+    const otherRev =
+      monthPayments.filter((p) => p.department !== 'Âm nhạc' && p.department !== 'Tiếng Anh').reduce((s, p) => s + p.amount, 0) +
+      walkinSales;
+
+    financeSummary = { monthCollected, totalDebt: debtRows, unpaidInvoices, musicRev, englishRev, otherRev };
+  }
+
+  return {
+    today,
+    activeScope: deptFilter || 'all',
+    stats: {
+      totalStudents,
+      totalProfileStudents,
+      unenrolledStudentsCount,
+      activeEnrollments: activeEnrollments.length,
+      musicActive,
+      englishActive,
+      todaySessionsCount: todaySessions.length,
+      expiringCount: expiringAlerts.length,
+      lowStockCount: lowStockCurriculums.length,
+      pendingReviewsCount,
+    },
+    subjectBreakdown,
+    expiringAlerts,
+    todaySessions,
+    lowStockCurriculums,
+    financeSummary,
+  };
+}
+
+export function getParentPortalData(token) {
+  const db = getDb();
+  const student = db
+    .prepare(
+      `SELECT s.*, b.name as branch_name, b.address as branch_address, b.phone as branch_phone
+       FROM students s
+       LEFT JOIN branches b ON b.id = s.branch_id
+       WHERE s.portal_token = ?`
+    )
+    .get(token);
+  if (!student) return null;
+
+  const enrollments = db
+    .prepare(
+      `SELECT e.*, t.short_name as teacher_name, t.full_name as teacher_full_name, b.name as branch_name
+       FROM enrollments e
+       LEFT JOIN teachers t ON t.id = e.teacher_id
+       LEFT JOIN branches b ON b.id = e.branch_id
+       WHERE e.student_id = ?
+       ORDER BY CASE WHEN e.status = 'Đang học' THEN 0 ELSE 1 END, e.start_date DESC`
+    )
+    .all(student.id);
+
+  const attendance = db
+    .prepare(
+      `SELECT a.*, e.course_name, e.subject, e.department, t.short_name as teacher_name
+       FROM attendance a
+       JOIN enrollments e ON e.id = a.enrollment_id
+       LEFT JOIN teachers t ON t.id = a.teacher_id
+       WHERE a.student_id = ?
+       ORDER BY a.session_date DESC`
+    )
+    .all(student.id);
+
+  const notes = db
+    .prepare(
+      `SELECT p.*, e.course_name, e.subject, e.department, t.short_name as teacher_name
+       FROM progress_notes p
+       LEFT JOIN enrollments e ON e.id = p.enrollment_id
+       LEFT JOIN teachers t ON t.id = p.teacher_id
+       WHERE p.student_id = ? AND COALESCE(p.approval_status, 'approved') = 'approved'
+       ORDER BY p.note_date DESC, p.id DESC`
+    )
+    .all(student.id);
+
+  const homework = db
+    .prepare(
+      `SELECT h.*, e.course_name, e.subject, e.department, t.short_name as teacher_name
+       FROM homework h
+       LEFT JOIN enrollments e ON e.id = h.enrollment_id
+       LEFT JOIN teachers t ON t.id = h.teacher_id
+       WHERE h.student_id = ?
+       ORDER BY h.completed ASC, h.assigned_date DESC`
+    )
+    .all(student.id);
+
+  const settings = getSettingsMap(db);
+  const invoices = db
+    .prepare(
+      `SELECT i.*, (i.total_amount - i.paid_amount) as balance,
+              COALESCE(NULLIF(i.course_start_date, ''), e.start_date, '') as course_start_date,
+              COALESCE(NULLIF(i.course_end_date, ''), e.expected_end_date, '') as course_end_date,
+              e.course_name
+       FROM invoices i
+       LEFT JOIN enrollments e ON e.id = i.enrollment_id
+       WHERE i.student_id = ?
+       ORDER BY i.created_at DESC`
+    )
+    .all(student.id)
+    .map((inv) => {
+      let vietqrSvg = '';
+      if (inv.balance > 0 && settings.bank_account) {
+        const payload = buildVietQrPayload({
+          bankCode: settings.bank_code || 'MB',
+          accountNo: settings.bank_account,
+          amount: inv.balance,
+          description: `${student.code} ${inv.invoice_no}`,
+        });
+        if (payload) {
+          try {
+            vietqrSvg = generateQrSvg(payload, { sizePx: 170, margin: 2 });
+          } catch {
+            vietqrSvg = '';
+          }
+        }
+      }
+      return { ...inv, vietqrSvg };
+    });
+
+  const payments = db
+    .prepare(
+      `SELECT p.*, i.invoice_no, i.title as invoice_title
+       FROM payments p
+       JOIN invoices i ON i.id = p.invoice_id
+       WHERE i.student_id = ?
+       ORDER BY p.paid_date DESC`
+    )
+    .all(student.id);
+
+  const holidays = db.prepare('SELECT * FROM holidays ORDER BY holiday_date ASC').all();
+
+  return { student, enrollments, attendance, notes, homework, invoices, payments, holidays, settings };
+}
+
+export function buildStyledExcelBuffer(mode = 'export', extraArgs = []) {
+  getDb(); // ensures DB & seed exist
+  const scriptPath = path.join(process.cwd(), 'scripts', 'excel_tools.py');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hd-xlsx-'));
+  const outPath = path.join(tmpDir, `${mode}.xlsx`);
+
+  try {
+    if (fs.existsSync(scriptPath)) {
+      execFileSync('python', [scriptPath, mode, outPath, resolveDbPath(), ...extraArgs.map(String)], { timeout: 15000 });
+      if (fs.existsSync(outPath)) {
+        return fs.readFileSync(outPath);
+      }
+    }
+  } catch (err) {
+    console.warn('Styled Python Excel export fallback to SheetJS:', err.message);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  return buildExcelWorkbookBuffer();
+}
+
+export function buildExcelWorkbookBuffer() {
+  const db = getDb();
+  const wb = XLSX.utils.book_new();
+
+  const studentRows = db
+    .prepare(
+      `SELECT s.code as 'Mã HV', s.full_name as 'Họ và tên', s.short_name as 'Tên gọi', s.dob as 'Ngày sinh',
+              s.gender as 'Giới tính', s.parent_name as 'Phụ huynh', s.parent_phone as 'SĐT', b.name as 'Cơ sở',
+              e.department as 'Phân môn', e.subject as 'Bộ môn', e.course_name as 'Khóa học', e.level as 'Trình độ',
+              e.curriculum_name as 'Giáo trình', t.short_name as 'Giáo viên', e.study_days as 'Ngày học', e.study_time as 'Giờ học',
+              e.start_date as 'Bắt đầu', e.expected_end_date as 'Dự kiến KT', e.used_sessions as 'Đã học',
+              e.remaining_sessions as 'Còn lại', e.final_fee as 'Học phí', e.status as 'Trạng thái'
+       FROM students s
+       LEFT JOIN branches b ON b.id = s.branch_id
+       LEFT JOIN enrollments e ON e.student_id = s.id
+       LEFT JOIN teachers t ON t.id = e.teacher_id
+       ORDER BY s.code ASC`
+    )
+    .all();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(studentRows), 'DS Hoc Vien');
+
+  const invoiceRows = db
+    .prepare(
+      `SELECT i.invoice_no as 'Số HĐ', s.code as 'Mã HV', s.full_name as 'Học viên', s.parent_phone as 'SĐT',
+              i.title as 'Nội dung', i.total_amount as 'Tổng tiền', i.paid_amount as 'Đã thu',
+              (i.total_amount - i.paid_amount) as 'Còn nợ', i.due_date as 'Hạn thu', i.status as 'Trạng thái'
+       FROM invoices i JOIN students s ON s.id = i.student_id ORDER BY i.id DESC`
+    )
+    .all();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(invoiceRows), 'Hoc Phi Cong No');
+
+  const currRows = db
+    .prepare(
+      `SELECT name as 'Tên giáo trình', department as 'Phân môn', import_date as 'Ngày nhập',
+              sell_price as 'Giá bán', qty_in as 'SL nhập', qty_sold as 'SL bán', stock as 'Tồn kho', branch_name as 'Cơ sở'
+       FROM curriculums ORDER BY department, name`
+    )
+    .all();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(currRows), 'Giao Trinh');
+
+  const attRows = db
+    .prepare(
+      `SELECT a.session_date as 'Ngày học', a.study_time as 'Giờ học', s.code as 'Mã HV', s.full_name as 'Học viên',
+              e.subject as 'Bộ môn', t.short_name as 'Giáo viên', a.status as 'Trạng thái', a.note as 'Ghi chú'
+       FROM attendance a
+       JOIN students s ON s.id = a.student_id
+       JOIN enrollments e ON e.id = a.enrollment_id
+       LEFT JOIN teachers t ON t.id = a.teacher_id
+       ORDER BY a.session_date DESC`
+    )
+    .all();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(attRows), 'Diem Danh');
+
+  return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+}
+
+export function getEnrichedStudentsForUser(db, user, filters = {}) {
+  const forcedDept = getEffectiveDept(user);
+  const dept = forcedDept || filters.department || '';
+  const branchId = filters.branch_id || '';
+  const isTeacher = user?.role === 'teacher';
+  const hideContact =
+    isTeacher || (user?.role !== 'admin' && user?.permissions && user.permissions.canViewStudentContact === false);
+  const teacherScopeId = getTeacherScopeId(user);
+  const teacherIdParam = isTeacher ? String(teacherScopeId) : filters.teacher_id || '';
+
+  const students = db
+    .prepare(
+      `SELECT s.*, b.name as branch_name
+       FROM students s
+       LEFT JOIN branches b ON b.id = s.branch_id
+       ORDER BY s.id DESC`
+    )
+    .all();
+
+  const enrollments = db
+    .prepare(
+      `SELECT e.*, t.short_name as teacher_name
+       FROM enrollments e
+       LEFT JOIN teachers t ON t.id = e.teacher_id
+       ORDER BY CASE WHEN e.status = 'Đang học' THEN 0 ELSE 1 END, e.id DESC`
+    )
+    .all();
+
+  const enrollMap = new Map();
+  const totalEnrollCount = new Map();
+  for (const e of enrollments) {
+    totalEnrollCount.set(e.student_id, (totalEnrollCount.get(e.student_id) || 0) + 1);
+    if (forcedDept && e.department !== forcedDept) continue;
+    if (isTeacher && Number(e.teacher_id) !== teacherScopeId) continue;
+    if (!enrollMap.has(e.student_id)) enrollMap.set(e.student_id, []);
+    enrollMap.get(e.student_id).push(e);
+  }
+
+  const debtMap = new Map();
+  if (!isTeacher) {
+    const invRows = db
+      .prepare(
+        `SELECT i.student_id, COALESCE(e.department, 'Chung') as department,
+                SUM(i.total_amount) as total_billed, SUM(i.paid_amount) as total_paid
+         FROM invoices i
+         LEFT JOIN enrollments e ON e.id = i.enrollment_id
+         GROUP BY i.student_id, COALESCE(e.department, 'Chung')`
+      )
+      .all();
+    for (const r of invRows) {
+      if (forcedDept && r.department !== forcedDept && r.department !== 'Chung') continue;
+      const prev = debtMap.get(r.student_id) || { billed: 0, paid: 0 };
+      prev.billed += Number(r.total_billed || 0);
+      prev.paid += Number(r.total_paid || 0);
+      debtMap.set(r.student_id, prev);
+    }
+  }
+
+  const base = students
+    .map((s) => {
+      const fin = debtMap.get(s.id) || { billed: 0, paid: 0 };
+      const studentEnrollments = (enrollMap.get(s.id) || []).map((en) =>
+        isTeacher
+          ? {
+              ...en,
+              fee_per_session: null,
+              tuition_fee: null,
+              discount_amount: null,
+              final_fee: null,
+            }
+          : en
+      );
+      if (hideContact) {
+        return {
+          id: s.id,
+          code: s.code,
+          short_name: s.short_name,
+          full_name: s.full_name,
+          department: s.department,
+          branch_id: s.branch_id,
+          branch_name: s.branch_name,
+          status: s.status,
+          competitions_certificates: s.competitions_certificates || '',
+          dob: null,
+          birth_year: null,
+          gender: null,
+          religion: null,
+          parent_name: null,
+          parent_phone: null,
+          portal_token: null,
+          notes: null,
+          enrollments: studentEnrollments,
+          total_billed: isTeacher ? null : fin.billed,
+          total_paid: isTeacher ? null : fin.paid,
+          debt_balance: isTeacher ? null : Math.max(0, fin.billed - fin.paid),
+        };
+      }
+      return {
+        ...s,
+        enrollments: studentEnrollments,
+        total_billed: fin.billed,
+        total_paid: fin.paid,
+        debt_balance: Math.max(0, fin.billed - fin.paid),
+      };
+    })
+    .filter((s) => {
+      if (branchId && String(s.branch_id) !== String(branchId)) return false;
+      if (dept) {
+        const hasAnyEnrollment = (totalEnrollCount.get(s.id) || 0) > 0;
+        const hasDeptEnrollment = s.enrollments.some((e) => e.department === dept);
+        const studentMatchesDept = !hasAnyEnrollment && (s.department === dept || s.department === 'Cả hai' || s.department === 'Chung');
+        if (!hasDeptEnrollment && !studentMatchesDept) return false;
+      }
+      if (teacherIdParam && !s.enrollments.some((e) => String(e.teacher_id) === String(teacherIdParam))) return false;
+      return true;
+    });
+
+  return applyStudentFiltersAndSort(base, filters);
+}
+
+export function buildFilteredStudentsExcelBuffer(students) {
+  const wb = XLSX.utils.book_new();
+  const rows = (students || []).map((s, idx) => {
+    const e = getPrimaryEnrollment(s);
+    const activeEnrs = (s.enrollments || []).filter((en) => en.status === 'Đang học');
+    const multiCourses = activeEnrs.length > 1;
+    return {
+      STT: idx + 1,
+      'MÃ HV': s.code || '',
+      'TÊN': s.short_name || '',
+      'HỌ VÀ TÊN HV': s.full_name || '',
+      'NGÀY SINH': s.dob || '',
+      'NĂM SINH': s.birth_year || '',
+      'GIỚI TÍNH': s.gender || '',
+      'TÔN GIÁO': s.religion || 'Không',
+      'TÊN PHỤ HUYNH': s.parent_name || '',
+      'ĐIỆN THOẠI': s.parent_phone || '',
+      'CƠ SỞ': s.branch_name || '',
+      'BỘ MÔN': multiCourses ? Array.from(new Set(activeEnrs.map((x) => x.subject).filter(Boolean))).join(', ') : (e?.subject || ''),
+      'HÌNH THỨC': e?.class_format || '',
+      'TRÌNH ĐỘ': e?.level || '',
+      'GIÁO TRÌNH': e?.curriculum_name || '',
+      'KHÓA HỌC': multiCourses ? activeEnrs.map((x) => x.course_name).join(' + ') : (e?.course_name || ''),
+      'GIÁO VIÊN': multiCourses ? Array.from(new Set(activeEnrs.map((x) => x.teacher_name).filter(Boolean))).join(', ') : (e?.teacher_name || ''),
+      'NGÀY HỌC': multiCourses ? activeEnrs.map((x) => x.study_days).filter(Boolean).join(' / ') : (e?.study_days || ''),
+      'GIỜ HỌC': multiCourses ? activeEnrs.map((x) => x.study_time).filter(Boolean).join(' / ') : (e?.study_time || ''),
+      'NGÀY BẮT ĐẦU': e?.start_date || '',
+      'DỰ KIẾN KT': e?.expected_end_date || '',
+      'SỐ BUỔI': multiCourses ? activeEnrs.reduce((sum, x) => sum + Number(x.total_sessions || 0), 0) : (e ? Number(e.total_sessions || 0) : ''),
+      'ĐÃ HỌC': multiCourses ? activeEnrs.reduce((sum, x) => sum + Number(x.used_sessions || 0), 0) : (e ? Number(e.used_sessions || 0) : ''),
+      'SỐ BUỔI CÒN LẠI': multiCourses ? activeEnrs.reduce((sum, x) => sum + Number(x.remaining_sessions || 0), 0) : (e ? Number(e.remaining_sessions || 0) : ''),
+      'MỨC HP': multiCourses ? activeEnrs.reduce((sum, x) => sum + Number(x.tuition_fee || 0), 0) : (e ? Number(e.tuition_fee || 0) : ''),
+      'GIẢM HP': multiCourses ? activeEnrs.reduce((sum, x) => sum + Number(x.discount_amount || 0), 0) : (e ? Number(e.discount_amount || 0) : ''),
+      'THÀNH TIỀN': multiCourses ? activeEnrs.reduce((sum, x) => sum + Number(x.final_fee || 0), 0) : (e ? Number(e.final_fee || 0) : ''),
+      'CÔNG NỢ': s.debt_balance != null ? Number(s.debt_balance || 0) : '',
+      'TRẠNG THÁI': s.status || '',
+      'CÁC CUỘC THI & CHỨNG CHỈ': s.competitions_certificates || '',
+      'GHI CHÚ': s.notes || '',
+    };
+  });
+
+  const ws = XLSX.utils.json_to_sheet(rows);
+  ws['!cols'] = [
+    { wch: 5 },  // STT
+    { wch: 10 }, // MA HV
+    { wch: 12 }, // TEN
+    { wch: 24 }, // HO VA TEN
+    { wch: 12 }, // NGAY SINH
+    { wch: 10 }, // NAM SINH
+    { wch: 10 }, // GIOI TINH
+    { wch: 12 }, // TON GIAO
+    { wch: 20 }, // PHU HUYNH
+    { wch: 14 }, // SDT
+    { wch: 14 }, // CO SO
+    { wch: 12 }, // BO MON
+    { wch: 11 }, // HINH THUC
+    { wch: 12 }, // TRINH DO
+    { wch: 24 }, // GIAO TRINH
+    { wch: 26 }, // KHOA HOC
+    { wch: 15 }, // GIAO VIEN
+    { wch: 10 }, // NGAY HOC
+    { wch: 13 }, // GIO HOC
+    { wch: 13 }, // NGAY BD
+    { wch: 13 }, // DU KIEN KT
+    { wch: 9 },  // SO BUOI
+    { wch: 9 },  // DA HOC
+    { wch: 16 }, // SO BUOI CON LAI
+    { wch: 13 }, // MUC HP
+    { wch: 12 }, // GIAM HP
+    { wch: 13 }, // THANH TIEN
+    { wch: 13 }, // CONG NO
+    { wch: 13 }, // TRANG THAI
+    { wch: 28 }, // CAC CUOC THI & CHUNG CHI
+    { wch: 24 }, // GHI CHU
+  ];
+  XLSX.utils.book_append_sheet(wb, ws, 'DS HOC VIEN');
+  return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+}
+
+function normalizeDateFlexible(val) {
+  if (!val) return '';
+  if (typeof val === 'number') {
+    const parsed = XLSX.SSF.parse_date_code(val);
+    if (parsed && parsed.y) {
+      return `${parsed.y}-${String(parsed.m).padStart(2, '0')}-${String(parsed.d).padStart(2, '0')}`;
+    }
+  }
+  const s = String(val).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const m = s.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/);
+  if (m) return `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
+  return '';
+}
+
+function normalizePhoneVN(val) {
+  const raw = String(val ?? '').replace(/\s+/g, '').trim();
+  if (!raw) return '';
+  if (/^\d{9}$/.test(raw)) return `0${raw}`;
+  return raw;
+}
+
+function normalizeStudyTime(val) {
+  const s = String(val || '').trim();
+  if (!s) return '17:00-18:00';
+  return s.replace(/(\d{1,2})h(\d{2})/gi, '$1:$2');
+}
+
+function normalizeStudyDaysCompact(val) {
+  const s = String(val || '').trim();
+  if (!s) return '2,4';
+  const jsDays = parseStudyDays(s);
+  if (!jsDays.length) return '2,4';
+  return jsDays.map((d) => (d === 0 ? 'CN' : String(d + 1))).join(',');
+}
+
+function pickCol(rowObj, prefixes) {
+  for (const key of Object.keys(rowObj)) {
+    const normKey = key.replace(/\s+/g, ' ').trim().toUpperCase();
+    for (const p of prefixes) {
+      if (normKey === p || normKey.startsWith(p)) return rowObj[key];
+    }
+  }
+  return '';
+}
+
+function readSheetObjects(wb, sheetNames) {
+  for (const name of sheetNames) {
+    const ws = wb.Sheets[name];
+    if (!ws) continue;
+    const matrix = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+    // Find header row dynamically (handles DSHV Happy Days.xlsx where header is row 4!)
+    let headerIdx = 0;
+    for (let i = 0; i < Math.min(matrix.length, 8); i++) {
+      const joined = matrix[i].map((c) => String(c).toUpperCase()).join('|');
+      if (
+        joined.includes('HỌ VÀ TÊN') ||
+        joined.includes('TÊN HỌC CỤ') ||
+        joined.includes('TÊN KHOÁ HỌC') ||
+        joined.includes('TÊN KHÓA HỌC') ||
+        joined.includes('NGÀY NGHỈ')
+      ) {
+        headerIdx = i;
+        break;
+      }
+    }
+    const headers = matrix[headerIdx] || [];
+    const out = [];
+    for (let r = headerIdx + 1; r < matrix.length; r++) {
+      const rowArr = matrix[r];
+      if (!rowArr || !rowArr.some((v) => String(v).trim() !== '')) continue;
+      const obj = {};
+      headers.forEach((h, idx) => {
+        if (String(h).trim()) obj[String(h)] = rowArr[idx] ?? '';
+      });
+      out.push(obj);
+    }
+    return { name, rows: out };
+  }
+  return null;
+}
+
+export function importStudentsFromExcelBuffer(buffer, options = {}) {
+  const { allowTeachers = true } = options;
+  const db = getDb();
+  const wb = XLSX.read(buffer, { type: 'buffer' });
+  const summary = {
+    importedStudents: 0,
+    importedEnrollments: 0,
+    importedCourses: 0,
+    importedTeachers: 0,
+    importedCurriculums: 0,
+    importedHolidays: 0,
+    skipped: 0,
+    sheetName: wb.SheetNames[0] || '',
+  };
+
+  // 1. Import KHÓA HỌC if present
+  const khSheet = readSheetObjects(wb, ['KHÓA HỌC', 'KHOA HOC']);
+  if (khSheet) {
+    const existingCourseKeys = new Set(
+      db
+        .prepare('SELECT name FROM courses')
+        .all()
+        .map((c) => String(c.name || '').replace(/\s+/g, ' ').trim().toLowerCase())
+    );
+    for (const r of khSheet.rows) {
+      const name = String(pickCol(r, ['TÊN KHÓA HỌC', 'TÊN KHOÁ HỌC'])).replace(/\s+/g, ' ').trim();
+      if (!name) continue;
+      const normKey = name.toLowerCase();
+      if (existingCourseKeys.has(normKey)) continue;
+      const dept = String(pickCol(r, ['PHÂN MÔN']) || (name.toLowerCase().includes('english') || name.toLowerCase().includes('ielts') || name.toLowerCase().includes('cambridge') ? 'Tiếng Anh' : 'Âm nhạc')).trim();
+      const subj = String(pickCol(r, ['BỘ MÔN']) || name.split(/\s+/)[0]).trim();
+      const fmt = String(pickCol(r, ['HÌNH THỨC']) || (name.includes('2HV') ? '2HV' : name.includes('Nhóm') ? 'Nhóm' : 'Cá nhân')).trim();
+      const lvl = String(pickCol(r, ['TRÌNH ĐỘ']) || '').trim();
+      const sess = Math.max(1, Number(pickCol(r, ['SỐ BUỔI'])) || 12);
+      const price = Math.max(0, Number(pickCol(r, ['GIÁ KHÓA HỌC'])) || 0);
+      const dur = Math.max(15, Number(pickCol(r, ['THỜI LƯỢNG'])) || 60);
+      db.prepare('INSERT INTO courses (name, department, subject, class_format, level, sessions_count, price, duration_minutes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+        name, dept, subj, fmt, lvl, sess, price, dur
+      );
+      existingCourseKeys.add(normKey);
+      summary.importedCourses += 1;
+    }
+  }
+
+  // 2. Import GIÁO VIÊN if present (Admin only when allowTeachers is true)
+  const gvSheet = allowTeachers ? readSheetObjects(wb, ['GIÁO VIÊN', 'GIAO VIEN']) : null;
+  if (gvSheet) {
+    for (const r of gvSheet.rows) {
+      const fullName = String(pickCol(r, ['HỌ VÀ TÊN'])).trim();
+      const shortName = String(pickCol(r, ['TÊN GỌI', 'TÊN GV']) || fullName).trim();
+      if (!fullName) continue;
+      const exists = db.prepare('SELECT id FROM teachers WHERE full_name = ? OR short_name = ?').get(fullName, shortName);
+      if (exists) continue;
+      const dept = String(pickCol(r, ['PHÂN MÔN']) || 'Âm nhạc').trim();
+      const rateRaw = String(pickCol(r, ['MỨC LƯƠNG', 'ĐƠN GIÁ']) || '80000').replace(/[^\d]/g, '');
+      const rate = Number(rateRaw) || 80000;
+      db.prepare(
+        'INSERT INTO teachers (full_name, short_name, department, subjects, phone, email, work_days, periods_note, pay_type, rate_amount, work_history, branch_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      ).run(
+        fullName,
+        shortName,
+        dept,
+        String(pickCol(r, ['CHUYÊN MÔN']) || '').trim(),
+        normalizePhoneVN(pickCol(r, ['SĐT'])),
+        String(pickCol(r, ['EMAIL']) || '').trim(),
+        String(pickCol(r, ['NGÀY LÀM VIỆC']) || '').trim(),
+        String(pickCol(r, ['SỐ TIẾT']) || '').trim(),
+        String(pickCol(r, ['LOẠI LƯƠNG']) || '').includes('tháng') ? 'base_salary' : 'per_session',
+        rate,
+        String(pickCol(r, ['LỊCH SỬ LÀM VIỆC']) || '').trim(),
+        1
+      );
+      summary.importedTeachers += 1;
+    }
+  }
+
+  // 3. Import GIÁO TRÌNH if present
+  const gtSheet = readSheetObjects(wb, ['GIÁO TRÌNH', 'GIAO TRINH']);
+  if (gtSheet) {
+    const normCurrKey = (s) => String(s || '').replace(/\s+/g, '').toLowerCase();
+    const existingCurrKeys = new Set(
+      db.prepare('SELECT name FROM curriculums').all().map((c) => normCurrKey(c.name))
+    );
+    for (const r of gtSheet.rows) {
+      const name = String(pickCol(r, ['TÊN HỌC CỤ'])).replace(/\s+/g, ' ').trim();
+      if (!name) continue;
+      const key = normCurrKey(name);
+      if (existingCurrKeys.has(key)) continue;
+      const qtyIn = Math.max(0, Number(pickCol(r, ['SL NHẬP'])) || 0);
+      const qtySold = Math.max(0, Number(pickCol(r, ['SL ĐÃ BÁN'])) || 0);
+      const stock = Math.max(0, Number(pickCol(r, ['TỒN KHO'])) || (qtyIn - qtySold));
+      db.prepare(
+        'INSERT INTO curriculums (name, department, import_date, cost_price, sell_price, qty_in, qty_sold, stock, min_stock, branch_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 5, ?)'
+      ).run(
+        name,
+        String(pickCol(r, ['PHÂN MÔN']) || 'Âm nhạc').trim(),
+        String(pickCol(r, ['NGÀY NHẬP', 'NGÀY']) || todayISO()).trim(),
+        Number(pickCol(r, ['GIÁ NHẬP'])) || 0,
+        Number(pickCol(r, ['GIÁ BÁN'])) || 0,
+        qtyIn,
+        qtySold,
+        stock,
+        String(pickCol(r, ['CƠ SỞ', 'TRUNG TÂM']) || 'Happy Days').trim()
+      );
+      existingCurrKeys.add(key);
+      summary.importedCurriculums += 1;
+    }
+  }
+
+  // 4. Import NGÀY LỄ NGHỈ if present
+  const hlSheet = readSheetObjects(wb, ['NGÀY LỄ NGHỈ', 'NGAY LE NGHI']);
+  if (hlSheet) {
+    for (const r of hlSheet.rows) {
+      const d = normalizeDateFlexible(pickCol(r, ['NGÀY NGHỈ']));
+      const nm = String(pickCol(r, ['TÊN DỊP LỄ']) || '').trim();
+      if (!d || !nm) continue;
+      db.prepare('INSERT OR IGNORE INTO holidays (holiday_date, name) VALUES (?, ?)').run(d, nm);
+      summary.importedHolidays += 1;
+    }
+  }
+
+  // 5. Import DS HỌC VIÊN / DS HỌC VIÊN Full
+  const hvSheet = readSheetObjects(wb, ['DS HỌC VIÊN', 'DS HỌC VIÊN Full', wb.SheetNames[0]]);
+  if (hvSheet) {
+    summary.sheetName = hvSheet.name;
+    const branches = db.prepare('SELECT id, name FROM branches').all();
+    const teachers = db.prepare('SELECT id, short_name, full_name FROM teachers').all();
+    const courses = db.prepare('SELECT * FROM courses').all();
+    const holidays = db.prepare('SELECT holiday_date FROM holidays').all().map((h) => h.holiday_date);
+
+    for (const r of hvSheet.rows) {
+      const fullName = String(pickCol(r, ['HỌ VÀ TÊN HV', 'HỌ VÀ TÊN', 'FULL_NAME'])).trim();
+      if (!fullName || fullName.startsWith('DANH SÁCH')) {
+        summary.skipped += 1;
+        continue;
+      }
+
+      const dob = normalizeDateFlexible(pickCol(r, ['NGÀY SINH']));
+      const birthYear = Number(pickCol(r, ['NĂM SINH'])) || (dob ? Number(dob.slice(0, 4)) : null);
+      const shortName = String(pickCol(r, ['TÊN']) || fullName.split(/\s+/).pop()).trim();
+      const parentName = String(pickCol(r, ['TÊN PHỤ HUYNH', 'PHỤ HUYNH'])).trim();
+      const parentPhone = normalizePhoneVN(pickCol(r, ['ĐIỆN THOẠI', 'SĐT']));
+      const gender = String(pickCol(r, ['GIỚI TÍNH']) || 'Nữ').trim();
+      const religion = String(pickCol(r, ['TÔN GIÁO']) || '').trim();
+      const competitionsCertificates = String(pickCol(r, ['CÁC CUỘC THI', 'CUỘC THI', 'CHỨNG CHỈ']) || '').trim();
+      const notes = String(pickCol(r, ['GHI CHÚ']) || '').trim();
+      const branchText = String(pickCol(r, ['CƠ SỞ']) || '').trim().toLowerCase();
+      const branch = branches.find((b) => branchText && b.name.toLowerCase().includes(branchText)) || branches[0];
+
+      let student = db.prepare('SELECT * FROM students WHERE full_name = ?').get(fullName);
+      if (!student) {
+        const code = nextCode(db, 'students', 'code', 'HV');
+        const token = generatePortalToken('ph');
+        const info = db
+          .prepare(
+            `INSERT INTO students (code, short_name, full_name, dob, birth_year, gender, religion, parent_name, parent_phone, branch_id, portal_token, notes, competitions_certificates)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(code, shortName, fullName, dob, birthYear, gender, religion, parentName, parentPhone, branch ? branch.id : 1, token, notes, competitionsCertificates);
+        student = db.prepare('SELECT * FROM students WHERE id = ?').get(info.lastInsertRowid);
+        summary.importedStudents += 1;
+      } else {
+        summary.skipped += 1;
+      }
+
+      // Create enrollment if course/subject is provided and student doesn't already have that exact active course
+      const subject = String(pickCol(r, ['BỘ MÔN']) || '').trim();
+      const courseInput = String(pickCol(r, ['KHÓA HỌC']) || '').trim();
+      if (subject || courseInput) {
+        const matchedCourse = courses.find((c) => c.name.toLowerCase() === courseInput.toLowerCase());
+        const deptRaw = String(pickCol(r, ['PHÂN MÔN']) || '').trim();
+        const englishSubjects = ['phonics', 'starters', 'movers', 'flyers', 'giao tiếp', 'ielts', 'tiếng anh'];
+        const department =
+          deptRaw ||
+          (matchedCourse?.department) ||
+          (englishSubjects.some((k) => `${subject} ${courseInput}`.toLowerCase().includes(k)) ? 'Tiếng Anh' : 'Âm nhạc');
+        const finalSubject = subject || matchedCourse?.subject || 'Piano';
+        const classFormat = String(pickCol(r, ['HÌNH THỨC']) || matchedCourse?.class_format || 'Cá nhân').trim();
+        const level = String(pickCol(r, ['TRÌNH ĐỘ']) || matchedCourse?.level || '').trim();
+        const curriculumName = String(pickCol(r, ['GIÁO TRÌNH']) || '').trim();
+        const teacherText = String(pickCol(r, ['GIÁO VIÊN']) || '').trim().toLowerCase();
+        const matchedTeacher = teachers.find((t) => teacherText && (t.short_name.toLowerCase() === teacherText || t.full_name.toLowerCase() === teacherText));
+        const totalSessions = Math.max(1, Number(pickCol(r, ['SỐ BUỔI'])) || matchedCourse?.sessions_count || 12);
+        const perSession = Number(pickCol(r, ['MỨC HP/BUỔI'])) || (matchedCourse ? Math.round(matchedCourse.price / Math.max(1, matchedCourse.sessions_count)) : 250000);
+        const rawTuition = Number(pickCol(r, ['MỨC HP'])) || (matchedCourse?.price || perSession * totalSessions);
+        const discount = Math.max(0, Number(pickCol(r, ['GIẢM HP'])) || 0);
+        const finalFee = Math.max(0, rawTuition - discount);
+        const studyDays = normalizeStudyDaysCompact(pickCol(r, ['NGÀY HỌC']));
+        const studyTime = normalizeStudyTime(pickCol(r, ['GIỜ HỌC']));
+        const startDate = normalizeDateFlexible(pickCol(r, ['NGÀY BẮT ĐẦU', 'NGÀY ĐỔI GT'])) || todayISO();
+        const courseName = courseInput && courseInput !== 'Theo sheet' ? courseInput : matchedCourse?.name || `${finalSubject} ${classFormat} ${totalSessions}b`;
+
+        const dupEnr = db
+          .prepare("SELECT id FROM enrollments WHERE student_id = ? AND course_name = ? AND status = 'Đang học'")
+          .get(student.id, courseName);
+
+        if (!dupEnr) {
+          const { expectedEndDate } = calculateCourseSchedule({
+            startDate,
+            studyDays,
+            totalSessions,
+            holidays,
+            excusedCount: 0,
+          });
+          const enrInfo = db
+            .prepare(
+              `INSERT INTO enrollments (
+                student_id, course_id, teacher_id, branch_id, department, subject, class_format, level,
+                curriculum_name, course_name, is_custom_sessions, total_sessions, remaining_sessions,
+                fee_per_session, tuition_fee, discount_amount, final_fee, study_days, study_time, room,
+                start_date, expected_end_date
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`
+            )
+            .run(
+              student.id,
+              matchedCourse ? matchedCourse.id : null,
+              matchedTeacher ? matchedTeacher.id : null,
+              branch ? branch.id : 1,
+              department,
+              finalSubject,
+              classFormat,
+              level,
+              curriculumName,
+              courseName,
+              totalSessions,
+              totalSessions,
+              perSession,
+              rawTuition,
+              discount,
+              finalFee,
+              studyDays,
+              studyTime,
+              startDate,
+              expectedEndDate
+            );
+          if (curriculumName && curriculumName !== 'Theo sheet') {
+            db.prepare('INSERT INTO curriculum_history (student_id, enrollment_id, curriculum_name, level, changed_date, note) VALUES (?, ?, ?, ?, ?, ?)').run(
+              student.id, enrInfo.lastInsertRowid, curriculumName, level, startDate, 'Import từ Excel'
+            );
+          }
+          if (finalFee > 0) {
+            const invNo = nextCode(db, 'invoices', 'invoice_no', `HP-${currentYear()}-`);
+            db.prepare(
+              `INSERT INTO invoices (invoice_no, student_id, enrollment_id, title, items_json, total_amount, paid_amount, due_date, status, note)
+               VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'Chưa thu', 'Tạo từ import Excel')`
+            ).run(invNo, student.id, enrInfo.lastInsertRowid, `Học phí ${courseName}`, JSON.stringify([{ name: courseName, qty: 1, price: finalFee }]), finalFee, startDate);
+          }
+          summary.importedEnrollments += 1;
+        }
+      }
+    }
+  }
+
+  return summary;
+}
+
+export function checkCandidateConflicts(candidate) {
+  const db = getDb();
+  const active = db
+    .prepare(
+      `SELECT e.*, s.full_name as student_name
+       FROM enrollments e
+       JOIN students s ON s.id = e.student_id
+       WHERE e.status = 'Đang học'`
+    )
+    .all();
+  return findScheduleConflicts(active, candidate);
+}
+
+export function logStudentHistory(db, { studentId, enrollmentId = null, changeType = 'Hồ sơ', title, detail = '', changedBy = '' }) {
+  if (!studentId || !title) return;
+  db.prepare(
+    'INSERT INTO student_history (student_id, enrollment_id, change_type, title, detail, changed_by) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(Number(studentId), enrollmentId ? Number(enrollmentId) : null, changeType, title, detail, changedBy || '');
+}
+
+function parseClockMinutes(hm) {
+  const m = String(hm || '').match(/(\d{1,2}):(\d{2})/);
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+function normalizeShiftTimeKey(timeStr) {
+  const r = parseTimeRangeMinutes(timeStr);
+  if (r) return `${r.start}-${r.end}`;
+  return String(timeStr || '').replace(/\s+/g, '').toLowerCase() || 'default';
+}
+
+export function resolveTeacherShiftRate(teacher, classFormat) {
+  if (!teacher || teacher.pay_type === 'base_salary') return 0;
+  const base = Number(teacher.rate_amount || 0);
+  if (classFormat === '2HV') {
+    return Number(teacher.rate_2hv || 0) > 0 ? Number(teacher.rate_2hv) : base;
+  }
+  if (classFormat === 'Nhóm') {
+    return Number(teacher.rate_group || 0) > 0 ? Number(teacher.rate_group) : base;
+  }
+  return base;
+}
+
+export function enrichCheckinsWithShiftStatus(db, checkins) {
+  const today = todayISO();
+  const cache = new Map();
+  const getDayShifts = (teacherId, isoDate) => {
+    const k = `${teacherId}_${isoDate}`;
+    if (!cache.has(k)) {
+      const evs = getScheduleEvents(isoDate, isoDate, { teacherId }, db);
+      // Group events into distinct shifts for that teacher on that day
+      const seen = new Set();
+      let minStart = Infinity;
+      let maxEnd = -Infinity;
+      for (const ev of evs) {
+        if (ev.attendance_status === 'excused' || ev.attendance_status === 'excused_no_makeup') continue;
+        const tKey = normalizeShiftTimeKey(ev.study_time);
+        seen.add(ev.class_format === 'Cá nhân' ? `${tKey}_e${ev.enrollment_id}` : `${tKey}_${ev.class_format}`);
+        const range = parseTimeRangeMinutes(ev.study_time);
+        if (range) {
+          if (range.start < minStart) minStart = range.start;
+          if (range.end > maxEnd) maxEnd = range.end;
+        }
+      }
+      const fmtMin = (mins) =>
+        `${String(Math.floor(mins / 60)).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}`;
+      cache.set(k, {
+        shiftCount: seen.size,
+        minStart: minStart === Infinity ? null : minStart,
+        maxEnd: maxEnd === -Infinity ? null : maxEnd,
+        windowLabel: minStart !== Infinity && maxEnd !== -Infinity ? `${fmtMin(minStart)}-${fmtMin(maxEnd)}` : '',
+      });
+    }
+    return cache.get(k);
+  };
+
+  return (checkins || []).map((c) => {
+    const dayInfo = getDayShifts(c.teacher_id, c.checkin_date);
+    const inMin = parseClockMinutes(c.checkin_time);
+    const outMin = parseClockMinutes(c.checkout_time);
+    let lateMinutes = 0;
+    let earlyLeaveMinutes = 0;
+    let shiftStatus = 'Đủ ca';
+    let shiftStatusLevel = 'success';
+
+    if (dayInfo.shiftCount === 0) {
+      shiftStatus = c.checkout_time ? 'Đã check-out (không có lịch)' : 'Chưa có lịch dạy';
+      shiftStatusLevel = 'neutral';
+    } else {
+      if (inMin !== null && dayInfo.minStart !== null && inMin > dayInfo.minStart + 5) {
+        lateMinutes = inMin - dayInfo.minStart;
+      }
+      if (!c.checkout_time) {
+        if (c.checkin_date < today) {
+          shiftStatus = 'Chưa check-out';
+          shiftStatusLevel = 'warning';
+        } else {
+          shiftStatus = lateMinutes > 0 ? `Đi trễ ${lateMinutes}p (Đang dạy)` : 'Đang dạy';
+          shiftStatusLevel = lateMinutes > 0 ? 'warning' : 'primary';
+        }
+      } else if (outMin !== null && dayInfo.maxEnd !== null && outMin < dayInfo.maxEnd - 5) {
+        earlyLeaveMinutes = dayInfo.maxEnd - outMin;
+        shiftStatus = `Về sớm ${earlyLeaveMinutes}p / Chưa hết ca`;
+        shiftStatusLevel = 'danger';
+      } else if (lateMinutes > 0) {
+        shiftStatus = `Đi trễ ${lateMinutes}p`;
+        shiftStatusLevel = 'warning';
+      }
+    }
+
+    return {
+      ...c,
+      scheduled_shifts_count: dayInfo.shiftCount,
+      scheduled_window: dayInfo.windowLabel,
+      late_minutes: lateMinutes,
+      early_leave_minutes: earlyLeaveMinutes,
+      shift_status: shiftStatus,
+      shift_status_level: shiftStatusLevel,
+    };
+  });
+}
+
+export function computeTeacherPayroll(db, monthYm, forcedDept = null) {
+  const month = String(monthYm || todayISO().slice(0, 7)).slice(0, 7);
+  const settings = getSettingsMap(db);
+  const globalPayOnAbsentTh1 = settings.pay_teacher_on_absent_th1 === '1' ? 1 : 0;
+
+  const teachers = forcedDept
+    ? db
+        .prepare(
+          `SELECT t.*, b.name as branch_name,
+                  (SELECT COUNT(*) FROM enrollments e WHERE e.teacher_id = t.id AND e.status = 'Đang học' AND e.department = ?) as active_students
+           FROM teachers t
+           LEFT JOIN branches b ON b.id = t.branch_id
+           WHERE t.department IN (?, 'Cả hai')
+           ORDER BY t.short_name ASC`
+        )
+        .all(forcedDept, forcedDept)
+    : db
+        .prepare(
+          `SELECT t.*, b.name as branch_name,
+                  (SELECT COUNT(*) FROM enrollments e WHERE e.teacher_id = t.id AND e.status = 'Đang học') as active_students
+           FROM teachers t
+           LEFT JOIN branches b ON b.id = t.branch_id
+           ORDER BY t.short_name ASC`
+        )
+        .all();
+
+  const checkins = db
+    .prepare(
+      `SELECT c.*, t.short_name as teacher_name, b.name as branch_name
+       FROM teacher_checkins c
+       JOIN teachers t ON t.id = c.teacher_id
+       LEFT JOIN branches b ON b.id = c.branch_id
+       WHERE c.checkin_date LIKE ?
+       ORDER BY c.checkin_date DESC, c.checkin_time DESC`
+    )
+    .all(`${month}%`);
+
+  const attRows = db
+    .prepare(
+      `SELECT a.id, a.teacher_id, a.student_id, a.enrollment_id, a.session_date,
+              COALESCE(NULLIF(a.study_time, ''), e.study_time, '') as study_time,
+              a.status, a.count_teacher_pay,
+              s.code as student_code, s.full_name as student_name,
+              e.course_name, e.subject, e.class_format
+       FROM attendance a
+       JOIN students s ON s.id = a.student_id
+       JOIN enrollments e ON e.id = a.enrollment_id
+       WHERE a.session_date LIKE ?
+         AND (
+           a.status IN ('present', 'makeup')
+           OR (a.status = 'absent' AND (a.count_teacher_pay = 1 OR (a.count_teacher_pay IS NULL AND ? = 1)))
+         )
+       ORDER BY a.session_date ASC, study_time ASC, a.id ASC`
+    )
+    .all(`${month}%`, globalPayOnAbsentTh1);
+
+  const adjustments = db
+    .prepare('SELECT * FROM teacher_salary_adjustments WHERE month_ym = ? ORDER BY id DESC')
+    .all(month);
+
+  return teachers.map((t) => {
+    const tCheckins = checkins.filter((c) => c.teacher_id === t.id);
+    const checkinDays = new Set(tCheckins.map((c) => c.checkin_date)).size;
+    const checkinSessions = tCheckins.length;
+
+    const tAtt = attRows.filter((a) => Number(a.teacher_id) === Number(t.id));
+
+    // Group attendance rows into actual teaching shifts (so 2HV / Nhóm classes with multiple students = 1 shift)
+    const shiftMap = new Map();
+    for (const a of tAtt) {
+      const timeKey = normalizeShiftTimeKey(a.study_time);
+      const isGroupClass = a.class_format === '2HV' || a.class_format === 'Nhóm';
+      const shiftKey = isGroupClass
+        ? `${a.session_date}__${timeKey}__${a.class_format}`
+        : `${a.session_date}__${timeKey}__enr_${a.enrollment_id}`;
+      if (!shiftMap.has(shiftKey)) {
+        const rate = resolveTeacherShiftRate(t, a.class_format);
+        shiftMap.set(shiftKey, {
+          shift_key: shiftKey,
+          session_date: a.session_date,
+          study_time: a.study_time || '—',
+          class_format: a.class_format || 'Cá nhân',
+          subject: a.subject || '',
+          course_name: a.course_name || '',
+          students: [],
+          has_th1_absent_pay: false,
+          rate,
+          amount: rate,
+        });
+      }
+      const sh = shiftMap.get(shiftKey);
+      if (!sh.students.some((st) => st.student_id === a.student_id && st.enrollment_id === a.enrollment_id)) {
+        sh.students.push({
+          student_id: a.student_id,
+          student_code: a.student_code,
+          student_name: a.student_name,
+          enrollment_id: a.enrollment_id,
+          status: a.status,
+        });
+      }
+      if (a.status === 'absent') sh.has_th1_absent_pay = true;
+    }
+
+    const shiftsBreakdown = Array.from(shiftMap.values()).map((sh) => ({
+      ...sh,
+      student_count: sh.students.length,
+    }));
+
+    const shifts1on1 = shiftsBreakdown.filter((sh) => sh.class_format === 'Cá nhân').length;
+    const shifts2hv = shiftsBreakdown.filter((sh) => sh.class_format === '2HV').length;
+    const shiftsGroup = shiftsBreakdown.filter((sh) => sh.class_format === 'Nhóm').length;
+
+    // Keep per-student summary (for reporting & backward compatibility)
+    const perStudentMap = new Map();
+    for (const sh of shiftsBreakdown) {
+      const share = sh.student_count > 0 ? Math.round(sh.amount / sh.student_count) : sh.amount;
+      for (const st of sh.students) {
+        const k = `${st.student_id}_${st.enrollment_id}`;
+        if (!perStudentMap.has(k)) {
+          perStudentMap.set(k, {
+            student_id: st.student_id,
+            student_code: st.student_code,
+            student_name: st.student_name,
+            enrollment_id: st.enrollment_id,
+            course_name: sh.course_name,
+            subject: sh.subject,
+            class_format: sh.class_format,
+            sessions: 0,
+            dates: [],
+            amount: 0,
+          });
+        }
+        const row = perStudentMap.get(k);
+        row.sessions += 1;
+        row.dates.push(sh.session_date);
+        row.amount += share;
+      }
+    }
+    const perStudentBreakdown = Array.from(perStudentMap.values());
+
+    const shiftCount = shiftsBreakdown.length;
+    const basePay =
+      t.pay_type === 'base_salary'
+        ? Number(t.rate_amount || 0)
+        : shiftsBreakdown.reduce((sum, sh) => sum + Number(sh.amount || 0), 0);
+
+    const tAdj = adjustments.filter((a) => a.teacher_id === t.id);
+    const bonusTotal = tAdj.filter((a) => a.adj_type === 'bonus').reduce((s, a) => s + Number(a.amount || 0), 0);
+    const deductionTotal = tAdj.filter((a) => a.adj_type === 'deduction').reduce((s, a) => s + Number(a.amount || 0), 0);
+    const netPay = Math.max(0, basePay + bonusTotal - deductionTotal);
+
+    return {
+      ...t,
+      rate_1on1: Number(t.rate_amount || 0),
+      rate_2hv: Number(t.rate_2hv || 0) > 0 ? Number(t.rate_2hv) : Number(t.rate_amount || 0),
+      rate_group: Number(t.rate_group || 0) > 0 ? Number(t.rate_group) : Number(t.rate_amount || 0),
+      sessions_month: shiftCount,
+      student_sessions: shiftCount,
+      shifts_1on1: shifts1on1,
+      shifts_2hv: shifts2hv,
+      shifts_group: shiftsGroup,
+      shifts_breakdown: shiftsBreakdown,
+      checkin_sessions: checkinSessions,
+      checkin_days: checkinDays,
+      per_student_breakdown: perStudentBreakdown,
+      adjustments: tAdj,
+      base_pay: basePay,
+      bonus_total: bonusTotal,
+      deduction_total: deductionTotal,
+      estimated_pay: netPay,
+      pay_teacher_on_absent_th1: Boolean(globalPayOnAbsentTh1),
+    };
+  });
+}

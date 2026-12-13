@@ -1,0 +1,34 @@
+# Dependencies
+node_modules/
+
+# Next.js & Cloudflare build outputs
+.next/
+out/
+.open-next/
+.wrangler/
+
+# Environment variables (never commit real secrets)
+.env
+.env.local
+.env.*.local
+
+# Local SQLite database & backups
+data/*.sqlite
+data/*.sqlite-wal
+data/*.sqlite-shm
+data/*.db
+*.bak
+
+# Local Excel spreadsheets & internal reference notes (avoid pushing student data)
+*.xlsx
+*.xls
+excel-mau/
+App Seny.docx.md
+
+# Logs, cache & OS files
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+*.tsbuildinfo
