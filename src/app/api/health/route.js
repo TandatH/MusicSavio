@@ -1,14 +1,18 @@
-import { getAppDb, isCloudflareWorkersRuntime, resolvePgConnectionString } from '../../../../lib/db-adapter.mjs';
+import { getAppDb, isCloudflareWorkersRuntime, resolvePgConnectionInfo } from '../../../../lib/db-adapter.mjs';
 
 export async function GET() {
-  const pgConn = await resolvePgConnectionString();
+  const pgInfo = await resolvePgConnectionInfo();
   let hostInfo = null;
-  if (pgConn) {
+  if (pgInfo.connectionString) {
     try {
-      const u = new URL(pgConn);
-      hostInfo = { host: u.hostname, port: u.port || '5432', hasBracketsInPassword: u.password.includes('[') || u.password.includes('%5B') };
+      const u = new URL(pgInfo.connectionString);
+      hostInfo = {
+        host: u.hostname,
+        port: u.port || '5432',
+        hasBracketsInPassword: u.password.includes('[') || u.password.includes('%5B'),
+      };
     } catch {
-      hostInfo = { parseError: 'DATABASE_URL không đúng định dạng URL (kiểm tra ký tự đặc biệt trong mật khẩu)' };
+      hostInfo = { parseError: 'Chuỗi kết nối không đúng định dạng URL' };
     }
   }
 
@@ -19,7 +23,8 @@ export async function GET() {
       ok: true,
       runtime: isCloudflareWorkersRuntime() ? 'cloudflare-workers' : 'node',
       dialect: db.dialect,
-      hasDatabaseUrl: Boolean(pgConn),
+      connectionSource: pgInfo.source,
+      isHyperdrive: pgInfo.isHyperdrive,
       hostInfo,
       usersCount: Number(row?.users_count || 0),
     });
@@ -28,7 +33,8 @@ export async function GET() {
       {
         ok: false,
         runtime: isCloudflareWorkersRuntime() ? 'cloudflare-workers' : 'node',
-        hasDatabaseUrl: Boolean(pgConn),
+        connectionSource: pgInfo.source,
+        isHyperdrive: pgInfo.isHyperdrive,
         hostInfo,
         error: err?.message || String(err),
       },
