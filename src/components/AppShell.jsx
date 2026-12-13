@@ -449,14 +449,17 @@ function LoginView({ onSuccess, toast }) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     setSubmitting(true);
+    setErrorMsg('');
     try {
       await apiJson('/api/auth/login', { method: 'POST', body: { username, password } });
       await onSuccess();
     } catch (err) {
+      setErrorMsg(err.message || 'Đăng nhập thất bại');
       toast(err.message, 'error');
     } finally {
       setSubmitting(false);
@@ -500,6 +503,21 @@ function LoginView({ onSuccess, toast }) {
               required
             />
           </div>
+          {errorMsg && (
+            <div
+              role="alert"
+              style={{
+                padding: '10px 12px',
+                borderRadius: 10,
+                background: 'var(--danger-bg, #fee2e2)',
+                color: 'var(--danger-fg, #b91c1c)',
+                fontSize: 13,
+                lineHeight: 1.45,
+              }}
+            >
+              {errorMsg}
+            </div>
+          )}
           <button type="submit" className="btn btn-primary" disabled={submitting} style={{ width: '100%', minHeight: 46 }}>
             {submitting ? 'Đang đăng nhập...' : 'Đăng nhập hệ thống'}
           </button>

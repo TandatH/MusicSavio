@@ -1,27 +1,21 @@
 import Link from 'next/link';
 import { PublicShell } from '../components/public/PublicShell';
-import { getCenterInfo } from '../lib/public-content.mjs';
 
-export default async function NotFoundPage() {
-  let centerInfo;
-  try {
-    centerInfo = await getCenterInfo();
-  } catch {
-    centerInfo = {
-      name: 'HAPPY DAYS',
-      subtitle: 'Trung tâm Âm nhạc Happy Days',
-      address: 'Trung tâm Âm nhạc Happy Days',
-      phone: '0909 759 026',
-      phoneHref: 'tel:0909759026',
-      email: 'tuvan@happydays.edu.vn',
-      hours: 'Thứ 2 – Chủ nhật: 08:00 – 20:30',
-      socials: [],
-      mapLink: 'https://maps.app.goo.gl/bKg1qzET7rmH3PBX6',
-    };
-  }
+const STATIC_CENTER_INFO = {
+  name: 'HAPPY DAYS',
+  subtitle: 'Trung tâm Âm nhạc Happy Days',
+  address: 'Trung tâm Âm nhạc Happy Days',
+  phone: '0909 759 026',
+  phoneHref: 'tel:0909759026',
+  email: 'tuvan@happydays.edu.vn',
+  hours: 'Thứ 2 – Chủ nhật: 08:00 – 20:30',
+  socials: [],
+  mapLink: 'https://maps.app.goo.gl/bKg1qzET7rmH3PBX6',
+};
 
+export default function NotFoundPage() {
   return (
-    <PublicShell division="am_nhac" centerInfo={centerInfo}>
+    <PublicShell division="am_nhac" centerInfo={STATIC_CENTER_INFO}>
       <section className="pub-section">
         <div className="pub-container">
           <div className="pub-card" style={{ maxWidth: 620, margin: '24px auto', textAlign: 'center', padding: 32 }}>
