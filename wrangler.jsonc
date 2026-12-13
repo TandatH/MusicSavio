@@ -6,6 +6,12 @@
     "nodejs_compat"
   ],
   "main": "vinext/server/fetch-handler",
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "8374bb80c9b54a10afec3899fbc10016"
+    }
+  ],
   "observability": {
     "enabled": true,
     "traces": {
