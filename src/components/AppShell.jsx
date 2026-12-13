@@ -77,8 +77,10 @@ export function AppShell({ title, children }) {
   }, []);
 
   const bootstrap = useCallback(async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
     try {
-      const { user: me } = await apiJson('/api/auth/me');
+      const { user: me } = await apiJson('/api/auth/me', { signal: controller.signal });
       if (me) {
         setUser(me);
         await refreshMeta();
@@ -88,6 +90,7 @@ export function AppShell({ title, children }) {
     } catch {
       setUser(null);
     } finally {
+      clearTimeout(timer);
       setLoading(false);
     }
   }, [refreshMeta]);

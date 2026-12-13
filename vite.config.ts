@@ -5,9 +5,12 @@ import { cloudflare } from "@cloudflare/vite-plugin";
 
 export default defineConfig({
   resolve: {
-    alias: {
-      [path.resolve("lib/cf-env.mjs")]: path.resolve("lib/cf-env.workers.mjs"),
-    },
+    alias: [
+      {
+        find: /^\.\/cf-env\.mjs$/,
+        replacement: path.resolve(process.cwd(), "lib/cf-env.workers.mjs"),
+      },
+    ],
   },
   plugins: [
     vinext(),

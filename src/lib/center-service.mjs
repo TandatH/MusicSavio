@@ -131,7 +131,6 @@ export function parseUserPermissionsOverride(rawJson) {
 }
 
 export async function getSessionUser(req) {
-  const db = await getDb();
   let token = '';
   if (req) {
     const authHeader = req.headers.get('authorization') || '';
@@ -143,6 +142,7 @@ export async function getSessionUser(req) {
   }
   const payload = verifySessionToken(token);
   if (!payload) return null;
+  const db = await getDb();
   const user = await db.get(
     'SELECT id, username, full_name, role, department_scope, teacher_id, active, permissions_json FROM users WHERE id = ?',
     payload.id
