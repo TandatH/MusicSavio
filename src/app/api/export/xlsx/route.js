@@ -15,8 +15,8 @@ export async function GET(req) {
   const isFilteredView = searchParams.get('filtered') === '1';
 
   if (isFilteredView) {
-    const db = getDb();
-    const students = getEnrichedStudentsForUser(db, auth.user, {
+    const db = await getDb();
+    const students = await getEnrichedStudentsForUser(db, auth.user, {
       q: searchParams.get('q') || '',
       department: searchParams.get('department') || '',
       branch_id: searchParams.get('branch_id') || '',
@@ -45,7 +45,7 @@ export async function GET(req) {
     });
   }
 
-  const buf = buildStyledExcelBuffer('export');
+  const buf = await buildStyledExcelBuffer('export');
   return new Response(buf, {
     status: 200,
     headers: {

@@ -10,8 +10,8 @@ export const metadata = {
   alternates: { canonical: `${SITE_URL}/gioi-thieu` },
 };
 
-export default function AboutPage() {
-  const centerInfo = getCenterInfo();
+export default async function AboutPage() {
+  const centerInfo = await getCenterInfo();
 
   return (
     <PublicShell division="am_nhac" centerInfo={centerInfo}>

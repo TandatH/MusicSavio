@@ -4,8 +4,8 @@ export async function PUT(req, { params }) {
   const auth = await requireApiUser(req, 'canTakeAttendance');
   if (auth.error) return auth.error;
   const { id } = await params;
-  const db = getDb();
-  const ex = db.prepare('SELECT * FROM progress_notes WHERE id = ?').get(Number(id));
+  const db = await getDb();
+  const ex = await db.get('SELECT * FROM progress_notes WHERE id = ?', Number(id));
   if (!ex) return Response.json({ error: 'Không tìm thấy nhận xét' }, { status: 404 });
 
   if (auth.user.role === 'teacher') {
@@ -55,13 +55,10 @@ export async function PUT(req, { params }) {
     }
   }
 
-  db.prepare(
-    `UPDATE progress_notes
+  await db.run(`UPDATE progress_notes
      SET note_date = ?, note_type = ?, skill_scores = ?, comment = ?,
          approval_status = ?, reviewed_by = ?, reviewed_at = ?, review_note = ?
-     WHERE id = ?`
-  ).run(
-    body.note_date ?? ex.note_date,
+     WHERE id = ?`, body.note_date ?? ex.note_date,
     body.note_type ?? ex.note_type,
     body.skill_scores ? JSON.stringify(body.skill_scores) : ex.skill_scores,
     body.comment ?? ex.comment,
@@ -69,8 +66,7 @@ export async function PUT(req, { params }) {
     reviewedBy,
     reviewedAt,
     reviewNote,
-    Number(id)
-  );
+    Number(id));
   return Response.json({ ok: true, approval_status: nextStatus });
 }
 
@@ -78,8 +74,8 @@ export async function DELETE(req, { params }) {
   const auth = await requireApiUser(req, 'canTakeAttendance');
   if (auth.error) return auth.error;
   const { id } = await params;
-  const db = getDb();
-  const ex = db.prepare('SELECT * FROM progress_notes WHERE id = ?').get(Number(id));
+  const db = await getDb();
+  const ex = await db.get('SELECT * FROM progress_notes WHERE id = ?', Number(id));
   if (!ex) return Response.json({ error: 'Không tìm thấy nhận xét' }, { status: 404 });
   if (auth.user.role === 'teacher') {
     const teacherScopeId = getTeacherScopeId(auth.user);
@@ -90,6 +86,6 @@ export async function DELETE(req, { params }) {
       return Response.json({ error: 'Nhận xét đã được Giáo vụ duyệt gửi phụ huynh, giáo viên không thể tự xóa' }, { status: 403 });
     }
   }
-  db.prepare('DELETE FROM progress_notes WHERE id = ?').run(Number(id));
+  await db.run('DELETE FROM progress_notes WHERE id = ?', Number(id));
   return Response.json({ ok: true });
 }

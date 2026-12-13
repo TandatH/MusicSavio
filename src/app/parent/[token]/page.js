@@ -8,7 +8,7 @@ export const dynamic = 'force-dynamic';
 
 export default async function ParentPortalPage({ params }) {
   const { token } = await params;
-  const data = getParentPortalData(decodeURIComponent(token));
+  const data = await getParentPortalData(decodeURIComponent(token));
 
   if (!data) {
     return (

@@ -30,12 +30,12 @@ export const metadata = {
   },
 };
 
-export default function PublicHomePage() {
-  const centerInfo = getCenterInfo();
-  const featuredCourses = getPublicCourses('am_nhac', { featuredOnly: true }).slice(0, 6);
-  const allCourses = getPublicCourses('am_nhac');
-  const teachers = getPublicTeachers('am_nhac').slice(0, 6);
-  const intakes = getUpcomingIntakes('am_nhac').slice(0, 4);
+export default async function PublicHomePage() {
+  const centerInfo = await getCenterInfo();
+  const featuredCourses = (await getPublicCourses('am_nhac', { featuredOnly: true })).slice(0, 6);
+  const allCourses = await getPublicCourses('am_nhac');
+  const teachers = (await getPublicTeachers('am_nhac')).slice(0, 6);
+  const intakes = (await getUpcomingIntakes('am_nhac')).slice(0, 4);
   const jsonLd = buildOrganizationJsonLd(centerInfo);
 
   return (

@@ -10,9 +10,9 @@ export const metadata = {
   alternates: { canonical: `${SITE_URL}/lich-khai-giang` },
 };
 
-export default function IntakesDirectoryPage() {
-  const centerInfo = getCenterInfo();
-  const intakes = getUpcomingIntakes('am_nhac');
+export default async function IntakesDirectoryPage() {
+  const centerInfo = await getCenterInfo();
+  const intakes = await getUpcomingIntakes('am_nhac');
 
   return (
     <PublicShell division="am_nhac" centerInfo={centerInfo}>

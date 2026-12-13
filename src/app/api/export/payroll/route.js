@@ -8,7 +8,7 @@ export async function GET(req) {
   const teacherId = searchParams.get('teacher_id') || '';
 
   const args = teacherId ? [month, String(Number(teacherId))] : [month];
-  const buf = buildStyledExcelBuffer('payroll', args);
+  const buf = await buildStyledExcelBuffer('payroll', args);
   const filename = teacherId ? `Bang-Luong-GV-${teacherId}-${month}.xlsx` : `Bang-Luong-Giao-Vien-Happy-Days-${month}.xlsx`;
 
   return new Response(buf, {

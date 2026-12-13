@@ -23,7 +23,7 @@ export async function POST(req) {
     return Response.json({ error: 'Dữ liệu gửi lên không hợp lệ.' }, { status: 400 });
   }
 
-  const db = getDb();
+  const db = await getDb();
   const res = await createTrialLead(db, body);
 
   if (res.honeypotTriggered) {

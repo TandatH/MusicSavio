@@ -13,8 +13,8 @@ export const metadata = {
 export default async function TrialRegistrationPage({ searchParams }) {
   const sp = (await searchParams) || {};
   const initialCourseId = sp.course || '';
-  const centerInfo = getCenterInfo();
-  const courses = getPublicCourses('am_nhac');
+  const centerInfo = await getCenterInfo();
+  const courses = await getPublicCourses('am_nhac');
 
   return (
     <PublicShell division="am_nhac" centerInfo={centerInfo}>

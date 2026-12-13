@@ -21,11 +21,9 @@ function sanitizePermissionsOverride(raw) {
 export async function GET(req) {
   const auth = await requireApiUser(req, 'canManageUsers');
   if (auth.error) return auth.error;
-  const db = getDb();
-  const roleOverrides = getRolePermissionOverrides(db);
-  const rows = db
-    .prepare('SELECT id, username, full_name, role, department_scope, teacher_id, active, permissions_json, created_at FROM users ORDER BY id ASC')
-    .all();
+  const db = await getDb();
+  const roleOverrides = await getRolePermissionOverrides(db);
+  const rows = await db.all('SELECT id, username, full_name, role, department_scope, teacher_id, active, permissions_json, created_at FROM users ORDER BY id ASC');
   const users = rows.map((u) => {
     const userOverride = parseUserPermissionsOverride(u.permissions_json);
     return {
@@ -40,7 +38,7 @@ export async function GET(req) {
 export async function POST(req) {
   const auth = await requireApiUser(req, 'canManageUsers');
   if (auth.error) return auth.error;
-  const db = getDb();
+  const db = await getDb();
   const body = await req.json();
   if (!body.username || !body.password || !body.full_name) {
     return Response.json({ error: 'Vui lòng nhập đầy đủ tên đăng nhập, mật khẩu và họ tên' }, { status: 400 });
@@ -54,22 +52,18 @@ export async function POST(req) {
     return Response.json({ error: 'Tài khoản Giáo viên bắt buộc phải liên kết với một hồ sơ Giáo viên' }, { status: 400 });
   }
   const username = body.username.trim();
-  const existing = db.prepare('SELECT id FROM users WHERE username = ?').get(username);
+  const existing = await db.get('SELECT id FROM users WHERE username = ?', username);
   if (existing) {
     return Response.json({ error: `Tên đăng nhập "${username}" đã tồn tại` }, { status: 400 });
   }
   const scope = role === 'admin' ? 'all' : (body.department_scope || 'Âm nhạc');
   const permsJson = role === 'admin' ? '' : sanitizePermissionsOverride(body.permissions_override);
-  const info = db
-    .prepare('INSERT INTO users (username, password_hash, full_name, role, department_scope, teacher_id, permissions_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
-    .run(
-      username,
+  const info = await db.run('INSERT INTO users (username, password_hash, full_name, role, department_scope, teacher_id, permissions_json) VALUES (?, ?, ?, ?, ?, ?, ?)', username,
       hashPassword(body.password),
       body.full_name.trim(),
       role,
       scope,
       role === 'teacher' ? teacherId : null,
-      permsJson
-    );
+      permsJson);
   return Response.json({ id: info.lastInsertRowid }, { status: 201 });
 }

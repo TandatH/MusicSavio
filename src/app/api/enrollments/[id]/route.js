@@ -5,9 +5,9 @@ export async function PUT(req, { params }) {
   if (auth.error) return auth.error;
   const { id } = await params;
   const enrId = Number(id);
-  const db = getDb();
+  const db = await getDb();
   const body = await req.json();
-  const existing = db.prepare('SELECT * FROM enrollments WHERE id = ?').get(enrId);
+  const existing = await db.get('SELECT * FROM enrollments WHERE id = ?', enrId);
   if (!existing) return Response.json({ error: 'Không tìm thấy khóa đăng ký' }, { status: 404 });
 
   const nextTeacherId = body.teacher_id !== undefined ? (body.teacher_id ? Number(body.teacher_id) : null) : existing.teacher_id;
@@ -18,7 +18,7 @@ export async function PUT(req, { params }) {
   const nextStart = body.start_date ?? existing.start_date;
 
   if (nextStatus === 'Đang học') {
-    const conflicts = checkCandidateConflicts({
+    const conflicts = await checkCandidateConflicts({
       id: enrId,
       student_id: existing.student_id,
       teacher_id: nextTeacherId,
@@ -50,11 +50,8 @@ export async function PUT(req, { params }) {
     }
   }
 
-  db.prepare(
-    `UPDATE enrollments SET teacher_id = ?, branch_id = ?, study_days = ?, study_time = ?, room = ?,
-     status = ?, level = ?, curriculum_name = ?, total_sessions = ?, start_date = ? WHERE id = ?`
-  ).run(
-    nextTeacherId,
+  await db.run(`UPDATE enrollments SET teacher_id = ?, branch_id = ?, study_days = ?, study_time = ?, room = ?,
+     status = ?, level = ?, curriculum_name = ?, total_sessions = ?, start_date = ? WHERE id = ?`, nextTeacherId,
     body.branch_id ? Number(body.branch_id) : existing.branch_id,
     nextDays,
     nextTime,
@@ -64,18 +61,15 @@ export async function PUT(req, { params }) {
     body.curriculum_name ?? existing.curriculum_name,
     body.total_sessions ? Number(body.total_sessions) : existing.total_sessions,
     nextStart,
-    enrId
-  );
+    enrId);
 
-  const updated = recalculateEnrollment(db, enrId);
+  const updated = await recalculateEnrollment(db, enrId);
 
   // Sync invoice course date range if linked
   if (updated) {
-    db.prepare('UPDATE invoices SET course_start_date = ?, course_end_date = ? WHERE enrollment_id = ?').run(
-      updated.start_date,
+    await db.run('UPDATE invoices SET course_start_date = ?, course_end_date = ? WHERE enrollment_id = ?', updated.start_date,
       updated.expected_end_date,
-      enrId
-    );
+      enrId);
   }
 
   const changes = [];
@@ -87,7 +81,7 @@ export async function PUT(req, { params }) {
   if (body.change_reason) changes.push(`Lý do: ${body.change_reason}`);
 
   if (changes.length > 0) {
-    logStudentHistory(db, {
+    await logStudentHistory(db, {
       studentId: existing.student_id,
       enrollmentId: enrId,
       changeType: nextDays !== existing.study_days || nextTime !== existing.study_time ? 'Đổi ca/ngày' : 'Cập nhật khóa học',
@@ -104,7 +98,7 @@ export async function DELETE(req, { params }) {
   const auth = await requireApiUser(req, 'canManageStudents');
   if (auth.error) return auth.error;
   const { id } = await params;
-  const db = getDb();
-  db.prepare('DELETE FROM enrollments WHERE id = ?').run(Number(id));
+  const db = await getDb();
+  await db.run('DELETE FROM enrollments WHERE id = ?', Number(id));
   return Response.json({ ok: true });
 }

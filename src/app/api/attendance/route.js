@@ -13,7 +13,7 @@ const STATUS_LABELS = {
 export async function POST(req) {
   const auth = await requireApiUser(req, 'canTakeAttendance');
   if (auth.error) return auth.error;
-  const db = getDb();
+  const db = await getDb();
   const body = await req.json();
   const enrollmentId = Number(body.enrollment_id);
   const sessionDate = String(body.session_date || todayISO()).slice(0, 10);
@@ -22,7 +22,7 @@ export async function POST(req) {
     return Response.json({ error: 'Trạng thái điểm danh không hợp lệ' }, { status: 400 });
   }
 
-  const enr = db.prepare('SELECT * FROM enrollments WHERE id = ?').get(enrollmentId);
+  const enr = await db.get('SELECT * FROM enrollments WHERE id = ?', enrollmentId);
   if (!enr) return Response.json({ error: 'Không tìm thấy khóa học của học viên' }, { status: 404 });
   if (auth.user.role === 'teacher') {
     const teacherScopeId = getTeacherScopeId(auth.user);
@@ -50,8 +50,7 @@ export async function POST(req) {
     countTeacherPay = body.count_teacher_pay ? 1 : 0;
   }
 
-  db.prepare(
-    `INSERT INTO attendance (
+  await db.run(`INSERT INTO attendance (
        enrollment_id, student_id, teacher_id, session_date, study_time, status, note,
        makeup_mode, makeup_date, makeup_deadline, makeup_completed, count_teacher_pay, recorded_by
      )
@@ -66,9 +65,7 @@ export async function POST(req) {
        makeup_deadline = excluded.makeup_deadline,
        makeup_completed = excluded.makeup_completed,
        count_teacher_pay = excluded.count_teacher_pay,
-       recorded_by = excluded.recorded_by`
-  ).run(
-    enrollmentId,
+       recorded_by = excluded.recorded_by`, enrollmentId,
     enr.student_id,
     sessionTeacherId,
     sessionDate,
@@ -80,8 +77,7 @@ export async function POST(req) {
     makeupDeadline,
     makeupCompleted,
     countTeacherPay,
-    auth.user.id
-  );
+    auth.user.id);
 
   if (status !== 'present') {
     const parts = [STATUS_LABELS[status] || status];
@@ -90,7 +86,7 @@ export async function POST(req) {
     if (makeupDate) parts.push(`Ngày bù: ${makeupDate}`);
     if (makeupDeadline) parts.push(`Hạn bù: ${makeupDeadline}`);
     if (body.note) parts.push(`Ghi chú: ${body.note}`);
-    logStudentHistory(db, {
+    await logStudentHistory(db, {
       studentId: enr.student_id,
       enrollmentId,
       changeType: 'Điểm danh / Bù',
@@ -100,6 +96,6 @@ export async function POST(req) {
     });
   }
 
-  const updated = recalculateEnrollment(db, enrollmentId);
+  const updated = await recalculateEnrollment(db, enrollmentId);
   return Response.json({ enrollment: updated });
 }

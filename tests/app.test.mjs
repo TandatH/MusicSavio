@@ -10,6 +10,7 @@ import { buildVietQrPayload } from '../lib/vietqr.mjs';
 import { createSessionToken, hashPassword, resolveEffectivePermissions, ROLE_PERMISSIONS, verifyPassword, verifySessionToken } from '../lib/auth.mjs';
 import { calculateDistanceMeters, evaluateCheckinGps } from '../lib/geo.mjs';
 import { initDatabase, recalculateEnrollment } from '../lib/db.mjs';
+import { convertPlaceholdersToPg } from '../lib/db-adapter.mjs';
 import { execFileSync } from 'node:child_process';
 import {
   buildFilteredStudentsExcelBuffer,
@@ -135,7 +136,7 @@ test('Database schema initializes homework, settings, and Excel export works', (
   }
 });
 
-test('Python openpyxl generates styled template & export, and smart importer parses DSHV Happy Days.xlsx', () => {
+test('Python openpyxl generates styled template & export, and smart importer parses DSHV Happy Days.xlsx', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hd-xlsx-test-'));
   const dbPath = path.join(tmpDir, 'test.sqlite');
   const db = initDatabase(dbPath);
@@ -161,7 +162,7 @@ test('Python openpyxl generates styled template & export, and smart importer par
     if (fs.existsSync('DSHV Happy Days.xlsx')) {
       process.env.CENTER_DB_PATH = dbPath;
       const sampleBuf = fs.readFileSync('DSHV Happy Days.xlsx');
-      const res = importStudentsFromExcelBuffer(sampleBuf);
+      const res = await importStudentsFromExcelBuffer(sampleBuf);
       // Lê Thụy Tâm An is already seeded, dropdown reference rows 6..16 must be skipped cleanly
       assert.equal(res.sheetName, 'DS HỌC VIÊN Full');
       assert.ok(res.skipped >= 1);
@@ -325,7 +326,7 @@ test('T-06, T-07, T-08, T-09, T-10: Public filtering hides unpublished items, mi
   );
 });
 
-test('3 absence cases (TH1 absent, TH2 excused makeup, TH3 excused_no_makeup), student history & teacher payroll +- export', () => {
+test('3 absence cases (TH1 absent, TH2 excused makeup, TH3 excused_no_makeup), student history & teacher payroll +- export', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-ops-'));
   const dbPath = path.join(tmpDir, 'test.sqlite');
   const db = initDatabase(dbPath);
@@ -369,13 +370,13 @@ test('3 absence cases (TH1 absent, TH2 excused makeup, TH3 excused_no_makeup), s
     assert.equal(enr.expected_end_date, '2026-11-11');
 
     // Student history log
-    logStudentHistory(db, { studentId: st.id, enrollmentId: enrId, changeType: 'Đổi ca/ngày', title: 'Đổi lịch test', detail: '17:00 -> 18:00' });
+    await logStudentHistory(db, { studentId: st.id, enrollmentId: enrId, changeType: 'Đổi ca/ngày', title: 'Đổi lịch test', detail: '17:00 -> 18:00' });
     assert.equal(db.prepare('SELECT COUNT(*) as c FROM student_history WHERE student_id = ?').get(st.id).c, 1);
 
     // Teacher salary adjustments (+-) & Python Excel payroll workbook export
     db.prepare("INSERT INTO teacher_salary_adjustments (teacher_id, month_ym, adj_type, title, amount) VALUES (?, '2026-11', 'bonus', 'Thưởng dạy tốt', 200000)").run(t.id);
     db.prepare("INSERT INTO teacher_salary_adjustments (teacher_id, month_ym, adj_type, title, amount) VALUES (?, '2026-11', 'deduction', 'Tạm ứng', 50000)").run(t.id);
-    const payroll = computeTeacherPayroll(db, '2026-11');
+    const payroll = await computeTeacherPayroll(db, '2026-11');
     const teacherRow = payroll.find((x) => x.id === t.id);
     assert.equal(teacherRow.bonus_total, 200000);
     assert.equal(teacherRow.deduction_total, 50000);
@@ -445,7 +446,7 @@ test('Teacher progress notes require Giáo vụ approval before appearing on Par
   }
 });
 
-test('Fail-closed teacher scoping, ownership helpers, and admin permissions', () => {
+test('Fail-closed teacher scoping, ownership helpers, and admin permissions', async () => {
   assert.equal(ROLE_PERMISSIONS.admin.canAddStudentNotes, true);
   assert.equal(getTeacherScopeId({ role: 'admin', teacher_id: null }), null);
   assert.equal(getTeacherScopeId({ role: 'staff', teacher_id: null }), null);
@@ -461,20 +462,20 @@ test('Fail-closed teacher scoping, ownership helpers, and admin permissions', ()
     const enrT1 = db.prepare('SELECT id, student_id FROM enrollments WHERE teacher_id = ? LIMIT 1').get(t1.id);
     assert.ok(enrT1);
 
-    assert.equal(teacherOwnsEnrollment(db, t1.id, enrT1.id), true);
-    assert.equal(teacherOwnsEnrollment(db, t2.id, enrT1.id), false);
-    assert.equal(teacherTeachesStudent(db, t1.id, enrT1.student_id), true);
-    assert.equal(teacherTeachesStudent(db, -1, enrT1.student_id), false);
+    assert.equal(await teacherOwnsEnrollment(db, t1.id, enrT1.id), true);
+    assert.equal(await teacherOwnsEnrollment(db, t2.id, enrT1.id), false);
+    assert.equal(await teacherTeachesStudent(db, t1.id, enrT1.student_id), true);
+    assert.equal(await teacherTeachesStudent(db, -1, enrT1.student_id), false);
 
     // Teacher without teacher_id gets 0 students (fail-closed)
-    const brokenTeacherList = getEnrichedStudentsForUser(db, { role: 'teacher', teacher_id: null, department_scope: 'Âm nhạc' });
+    const brokenTeacherList = await getEnrichedStudentsForUser(db, { role: 'teacher', teacher_id: null, department_scope: 'Âm nhạc' });
     assert.equal(brokenTeacherList.length, 0);
 
     // Valid teacher only sees their own students and NO personal contact, portal links, or financial figures
     assert.equal(ROLE_PERMISSIONS.teacher.canManageMakeup, false);
     assert.equal(ROLE_PERMISSIONS.teacher.canViewStudentContact, false);
     assert.equal(ROLE_PERMISSIONS.teacher.canAddStudentNotes, false);
-    const t1Students = getEnrichedStudentsForUser(db, { role: 'teacher', teacher_id: t1.id, department_scope: 'Âm nhạc' });
+    const t1Students = await getEnrichedStudentsForUser(db, { role: 'teacher', teacher_id: t1.id, department_scope: 'Âm nhạc' });
     assert.ok(t1Students.length >= 1);
     for (const s of t1Students) {
       assert.equal(s.debt_balance, null);
@@ -496,13 +497,13 @@ test('Fail-closed teacher scoping, ownership helpers, and admin permissions', ()
   }
 });
 
-test('Highlighted student filters, sorting, and exact matching Excel export', () => {
+test('Highlighted student filters, sorting, and exact matching Excel export', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-filter-export-'));
   const dbPath = path.join(tmpDir, 'test.sqlite');
   const db = initDatabase(dbPath);
   try {
     const admin = { role: 'admin', department_scope: 'all', teacher_id: null };
-    const allStudents = getEnrichedStudentsForUser(db, admin);
+    const allStudents = await getEnrichedStudentsForUser(db, admin);
     assert.ok(allStudents.length >= 3);
 
     const opts = extractStudentFilterOptions(allStudents);
@@ -604,7 +605,7 @@ test('TH2 makeup auto-marks makeup_completed and conflict checker detects studen
   }
 });
 
-test('Way-B shift payroll groups 2HV shifts, supports flexible TH1 toggle, and flags early checkout', () => {
+test('Way-B shift payroll groups 2HV shifts, supports flexible TH1 toggle, and flags early checkout', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-wayb-'));
   const dbPath = path.join(tmpDir, 'test.sqlite');
   const db = initDatabase(dbPath);
@@ -649,7 +650,7 @@ test('Way-B shift payroll groups 2HV shifts, supports flexible TH1 toggle, and f
     // Day 2026-12-09 (Wednesday): 1-1 student absent (TH1) with default global setting = 0 => not counted
     db.prepare("INSERT INTO attendance (enrollment_id, student_id, teacher_id, session_date, study_time, status, count_teacher_pay) VALUES (?, ?, ?, '2026-12-09', '17:45-18:30', 'absent', NULL)").run(e1on1, sC, tId);
 
-    let row = computeTeacherPayroll(db, '2026-12').find((x) => x.id === tId);
+    let row = (await computeTeacherPayroll(db, '2026-12')).find((x) => x.id === tId);
     assert.equal(row.sessions_month, 2);
     assert.equal(row.shifts_2hv, 1);
     assert.equal(row.shifts_1on1, 1);
@@ -657,18 +658,18 @@ test('Way-B shift payroll groups 2HV shifts, supports flexible TH1 toggle, and f
 
     // Turn ON global TH1 flexible toggle -> now 2026-12-09 TH1 absent counts as 1 extra 1-1 shift (+80k = 260k)
     db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('pay_teacher_on_absent_th1', '1')").run();
-    row = computeTeacherPayroll(db, '2026-12').find((x) => x.id === tId);
+    row = (await computeTeacherPayroll(db, '2026-12')).find((x) => x.id === tId);
     assert.equal(row.sessions_month, 3);
     assert.equal(row.base_pay, 260000);
 
     // Override that specific session to count_teacher_pay = 0 -> back to 2 shifts (180k)
     db.prepare("UPDATE attendance SET count_teacher_pay = 0 WHERE enrollment_id = ? AND session_date = '2026-12-09'").run(e1on1);
-    row = computeTeacherPayroll(db, '2026-12').find((x) => x.id === tId);
+    row = (await computeTeacherPayroll(db, '2026-12')).find((x) => x.id === tId);
     assert.equal(row.sessions_month, 2);
     assert.equal(row.base_pay, 180000);
 
     // Early checkout check: teacher leaves at 17:55 when schedule runs 17:00-18:30 -> flagged 35 min early
-    const [enriched] = enrichCheckinsWithShiftStatus(db, [
+    const [enriched] = await enrichCheckinsWithShiftStatus(db, [
       { id: 1, teacher_id: tId, checkin_date: '2026-12-07', checkin_time: '16:55', checkout_time: '17:55' },
     ]);
     assert.equal(enriched.early_leave_minutes, 35);
@@ -711,7 +712,7 @@ test('Admin dynamic feature-lock permissions keep Admin full control and apply r
   assert.equal(staffLocked.canManageUsers, false);
 });
 
-test('nextCode picks true max numeric suffix per prefix and never collides on out-of-order rows', () => {
+test('nextCode picks true max numeric suffix per prefix and never collides on out-of-order rows', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-nextcode-'));
   const dbPath = path.join(tmpDir, 'test.sqlite');
   const db = initDatabase(dbPath);
@@ -725,15 +726,15 @@ test('nextCode picks true max numeric suffix per prefix and never collides on ou
     db.prepare("INSERT INTO invoices (invoice_no, student_id, title, total_amount) VALUES ('HP-2026-002', ?, 'D', 1000)").run(st.id);
     db.prepare("INSERT INTO invoices (invoice_no, student_id, title, total_amount) VALUES ('GT-2026-001', ?, 'E', 1000)").run(st.id);
 
-    assert.equal(nextCode(db, 'invoices', 'invoice_no', 'HP-2026-'), 'HP-2026-005');
-    assert.equal(nextCode(db, 'invoices', 'invoice_no', 'GT-2026-'), 'GT-2026-002');
+    assert.equal(await nextCode(db, 'invoices', 'invoice_no', 'HP-2026-'), 'HP-2026-005');
+    assert.equal(await nextCode(db, 'invoices', 'invoice_no', 'GT-2026-'), 'GT-2026-002');
   } finally {
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('competitions_certificates text field syncs to Teacher and Parent Portal while keeping teacher privacy intact', () => {
+test('competitions_certificates text field syncs to Teacher and Parent Portal while keeping teacher privacy intact', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-awards-'));
   const dbPath = path.join(tmpDir, 'test.sqlite');
   const prevEnv = process.env.CENTER_DB_PATH;
@@ -747,7 +748,7 @@ test('competitions_certificates text field syncs to Teacher and Parent Portal wh
     db.prepare('UPDATE students SET competitions_certificates = ? WHERE id = ?').run(sampleText, st.id);
 
     // Teacher sees competitions_certificates but still cannot see private contact fields
-    const teacherList = getEnrichedStudentsForUser(db, { role: 'teacher', teacher_id: enr.teacher_id });
+    const teacherList = await getEnrichedStudentsForUser(db, { role: 'teacher', teacher_id: enr.teacher_id });
     const row = teacherList.find((x) => x.id === st.id);
     assert.ok(row);
     assert.equal(row.competitions_certificates, sampleText);
@@ -755,7 +756,7 @@ test('competitions_certificates text field syncs to Teacher and Parent Portal wh
     assert.equal(row.portal_token, null);
 
     // Parent portal sees competitions_certificates
-    const portal = getParentPortalData(st.portal_token);
+    const portal = await getParentPortalData(st.portal_token);
     assert.ok(portal);
     assert.equal(portal.student.competitions_certificates, sampleText);
   } finally {
@@ -765,4 +766,15 @@ test('competitions_certificates text field syncs to Teacher and Parent Portal wh
     else process.env.CENTER_DB_PATH = prevEnv;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('PostgreSQL adapter converts ? placeholders safely without touching string literals', () => {
+  assert.equal(
+    convertPlaceholdersToPg("SELECT * FROM students WHERE code = ? AND notes != 'What?' AND status = ?"),
+    "SELECT * FROM students WHERE code = $1 AND notes != 'What?' AND status = $2"
+  );
+  assert.equal(
+    convertPlaceholdersToPg("INSERT INTO settings (key, value) VALUES (?, 'it''s ok?') ON CONFLICT (key) DO UPDATE SET value = ?"),
+    "INSERT INTO settings (key, value) VALUES ($1, 'it''s ok?') ON CONFLICT (key) DO UPDATE SET value = $2"
+  );
 });

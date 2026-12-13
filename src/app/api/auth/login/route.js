@@ -1,11 +1,11 @@
 import { ROLE_PERMISSIONS, createSessionToken, getDb, verifyPassword } from '../../../../lib/center-service.mjs';
 
 export async function POST(req) {
-  const db = getDb();
+  const db = await getDb();
   const body = await req.json();
   const username = String(body.username || '').trim();
   const password = String(body.password || '');
-  const user = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
+  const user = await db.get('SELECT * FROM users WHERE username = ?', username);
   if (!user || !user.active || !verifyPassword(password, user.password_hash)) {
     return Response.json({ error: 'Tên đăng nhập hoặc mật khẩu không đúng' }, { status: 401 });
   }

@@ -15,9 +15,9 @@ export async function PUT(req, { params }) {
   if (auth.error) return auth.error;
   const { id } = await params;
   const userId = Number(id);
-  const db = getDb();
+  const db = await getDb();
   const body = await req.json();
-  const ex = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+  const ex = await db.get('SELECT * FROM users WHERE id = ?', userId);
   if (!ex) return Response.json({ error: 'Không tìm thấy tài khoản' }, { status: 404 });
 
   const pwHash = body.password ? hashPassword(body.password) : ex.password_hash;
@@ -35,9 +35,7 @@ export async function PUT(req, { params }) {
     }
   }
   if (ex.role === 'admin' && ex.active && (nextRole !== 'admin' || !nextActive)) {
-    const otherAdmins = db
-      .prepare("SELECT COUNT(*) as c FROM users WHERE role = 'admin' AND active = 1 AND id != ?")
-      .get(userId).c;
+    const otherAdmins = (await db.get("SELECT COUNT(*) as c FROM users WHERE role = 'admin' AND active = 1 AND id != ?", userId)).c;
     if (otherAdmins === 0) {
       return Response.json({ error: 'Hệ thống phải còn ít nhất 1 tài khoản Admin đang hoạt động' }, { status: 400 });
     }
@@ -55,18 +53,14 @@ export async function PUT(req, { params }) {
       ? sanitizePermissionsOverride(body.permissions_override)
       : ex.permissions_json || '';
 
-  db.prepare(
-    'UPDATE users SET full_name = ?, role = ?, department_scope = ?, teacher_id = ?, active = ?, password_hash = ?, permissions_json = ? WHERE id = ?'
-  ).run(
-    body.full_name ?? ex.full_name,
+  await db.run('UPDATE users SET full_name = ?, role = ?, department_scope = ?, teacher_id = ?, active = ?, password_hash = ?, permissions_json = ? WHERE id = ?', body.full_name ?? ex.full_name,
     nextRole,
     nextScope,
     nextRole === 'teacher' ? nextTeacherId : null,
     nextActive,
     pwHash,
     nextPermsJson,
-    userId
-  );
+    userId);
   return Response.json({ ok: true });
 }
 
@@ -78,16 +72,14 @@ export async function DELETE(req, { params }) {
   if (userId === auth.user.id) {
     return Response.json({ error: 'Không thể xóa tài khoản đang đăng nhập' }, { status: 400 });
   }
-  const db = getDb();
-  const target = db.prepare('SELECT id, role, active FROM users WHERE id = ?').get(userId);
+  const db = await getDb();
+  const target = await db.get('SELECT id, role, active FROM users WHERE id = ?', userId);
   if (target && target.role === 'admin' && target.active) {
-    const otherAdmins = db
-      .prepare("SELECT COUNT(*) as c FROM users WHERE role = 'admin' AND active = 1 AND id != ?")
-      .get(userId).c;
+    const otherAdmins = (await db.get("SELECT COUNT(*) as c FROM users WHERE role = 'admin' AND active = 1 AND id != ?", userId)).c;
     if (otherAdmins === 0) {
       return Response.json({ error: 'Không thể xóa tài khoản Admin hoạt động duy nhất' }, { status: 400 });
     }
   }
-  db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+  await db.run('DELETE FROM users WHERE id = ?', userId);
   return Response.json({ ok: true });
 }

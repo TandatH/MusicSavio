@@ -10,11 +10,11 @@ export async function POST(req) {
     return Response.json({ error: 'Mật khẩu mới cần ít nhất 4 ký tự' }, { status: 400 });
   }
 
-  const db = getDb();
-  const row = db.prepare('SELECT * FROM users WHERE id = ?').get(auth.user.id);
+  const db = await getDb();
+  const row = await db.get('SELECT * FROM users WHERE id = ?', auth.user.id);
   if (!row || !verifyPassword(currentPassword, row.password_hash)) {
     return Response.json({ error: 'Mật khẩu hiện tại không đúng' }, { status: 400 });
   }
-  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(newPassword), auth.user.id);
+  await db.run('UPDATE users SET password_hash = ? WHERE id = ?', hashPassword(newPassword), auth.user.id);
   return Response.json({ ok: true });
 }

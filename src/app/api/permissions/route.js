@@ -10,8 +10,8 @@ import {
 export async function GET(req) {
   const auth = await requireApiUser(req, 'canManageUsers');
   if (auth.error) return auth.error;
-  const db = getDb();
-  const overrides = getRolePermissionOverrides(db);
+  const db = await getDb();
+  const overrides = await getRolePermissionOverrides(db);
   return Response.json({
     catalog: PERMISSION_CATALOG,
     defaults: ROLE_PERMISSIONS,
@@ -27,11 +27,11 @@ export async function GET(req) {
 export async function PUT(req) {
   const auth = await requireApiUser(req, 'canManageUsers');
   if (auth.error) return auth.error;
-  const db = getDb();
+  const db = await getDb();
   const body = await req.json();
 
   if (body.reset) {
-    db.prepare("DELETE FROM settings WHERE key = 'role_permissions_override'").run();
+    await db.run("DELETE FROM settings WHERE key = 'role_permissions_override'");
     return Response.json({
       ok: true,
       overrides: {},
@@ -43,7 +43,7 @@ export async function PUT(req) {
     });
   }
 
-  const current = getRolePermissionOverrides(db);
+  const current = await getRolePermissionOverrides(db);
   const next = { ...current };
   const validKeys = new Set(PERMISSION_CATALOG.map((p) => p.key));
 
@@ -59,7 +59,8 @@ export async function PUT(req) {
     }
   }
 
-  db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('role_permissions_override', ?)").run(
+  await db.run(
+    "INSERT INTO settings (key, value) VALUES ('role_permissions_override', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
     JSON.stringify(next)
   );
 

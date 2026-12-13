@@ -24,11 +24,11 @@ export const metadata = {
   },
 };
 
-export default function MusicDivisionPage() {
-  const centerInfo = getCenterInfo();
-  const courses = getPublicCourses('am_nhac');
-  const teachers = getPublicTeachers('am_nhac');
-  const intakes = getUpcomingIntakes('am_nhac');
+export default async function MusicDivisionPage() {
+  const centerInfo = await getCenterInfo();
+  const courses = await getPublicCourses('am_nhac');
+  const teachers = await getPublicTeachers('am_nhac');
+  const intakes = await getUpcomingIntakes('am_nhac');
 
   return (
     <DivisionPage

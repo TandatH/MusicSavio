@@ -5,13 +5,13 @@ export async function POST(req, { params }) {
   if (auth.error) return auth.error;
   const { id } = await params;
   const studentId = Number(id);
-  const db = getDb();
-  const student = db.prepare('SELECT id FROM students WHERE id = ?').get(studentId);
+  const db = await getDb();
+  const student = await db.get('SELECT id FROM students WHERE id = ?', studentId);
   if (!student) return Response.json({ error: 'Không tìm thấy học viên' }, { status: 404 });
 
   if (auth.user.role === 'teacher') {
     const teacherScopeId = getTeacherScopeId(auth.user);
-    if (!teacherTeachesStudent(db, teacherScopeId, studentId)) {
+    if (!(await teacherTeachesStudent(db, teacherScopeId, studentId))) {
       return Response.json({ error: 'Giáo viên chỉ được ghi nhận thông tin cho học viên mình phụ trách' }, { status: 403 });
     }
   }
@@ -20,7 +20,7 @@ export async function POST(req, { params }) {
   const title = String(body.title || '').trim();
   if (!title) return Response.json({ error: 'Vui lòng nhập tiêu đề / nội dung ghi nhận' }, { status: 400 });
 
-  logStudentHistory(db, {
+  await logStudentHistory(db, {
     studentId,
     enrollmentId: body.enrollment_id ? Number(body.enrollment_id) : null,
     changeType: body.change_type || (auth.user.role === 'teacher' ? 'GV nhập thông tin' : 'Hồ sơ'),
@@ -30,9 +30,9 @@ export async function POST(req, { params }) {
   });
 
   if (body.append_to_notes && body.detail) {
-    const cur = db.prepare('SELECT notes FROM students WHERE id = ?').get(studentId);
+    const cur = await db.get('SELECT notes FROM students WHERE id = ?', studentId);
     const merged = [cur?.notes, `[${auth.user.full_name}] ${title}: ${body.detail}`].filter(Boolean).join('\n');
-    db.prepare('UPDATE students SET notes = ? WHERE id = ?').run(merged, studentId);
+    await db.run('UPDATE students SET notes = ? WHERE id = ?', merged, studentId);
   }
 
   return Response.json({ ok: true }, { status: 201 });

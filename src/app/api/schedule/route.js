@@ -3,7 +3,7 @@ import { getDb, getEffectiveDept, getScheduleEvents, getTeacherScopeId, requireA
 export async function GET(req) {
   const auth = await requireApiUser(req);
   if (auth.error) return auth.error;
-  const db = getDb();
+  const db = await getDb();
   const { searchParams } = new URL(req.url);
   const fromISO = searchParams.get('from') || todayISO();
   const toISO = searchParams.get('to') || fromISO;
@@ -14,7 +14,7 @@ export async function GET(req) {
   const department = forcedDept || searchParams.get('department');
 
   const isTeacher = auth.user.role === 'teacher';
-  const rawEvents = getScheduleEvents(fromISO, toISO, { teacherId, branchId, department });
+  const rawEvents = await getScheduleEvents(fromISO, toISO, { teacherId, branchId, department });
   const events = isTeacher
     ? rawEvents.map((ev) => ({
         ...ev,
@@ -24,9 +24,7 @@ export async function GET(req) {
         makeup_deadline: '',
       }))
     : rawEvents;
-  const holidays = db
-    .prepare('SELECT * FROM holidays WHERE holiday_date BETWEEN ? AND ? ORDER BY holiday_date ASC')
-    .all(fromISO, toISO);
+  const holidays = await db.all('SELECT * FROM holidays WHERE holiday_date BETWEEN ? AND ? ORDER BY holiday_date ASC', fromISO, toISO);
 
   // Pending TH2 excused absences awaiting makeup — administrative scheduling (Giáo vụ / Admin only)
   let pendingMakeups = [];
@@ -49,7 +47,7 @@ export async function GET(req) {
       mParams.push(department);
     }
     makeupSql += ' ORDER BY a.session_date DESC LIMIT 30';
-    pendingMakeups = db.prepare(makeupSql).all(...mParams);
+    pendingMakeups = await db.all(makeupSql, ...mParams);
   }
 
   return Response.json({ events, holidays, pendingMakeups, activeScope: forcedDept || 'all' });

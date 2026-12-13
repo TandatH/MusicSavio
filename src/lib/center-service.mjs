@@ -1,7 +1,3 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { cookies } from 'next/headers.js';
 import * as XLSX from 'xlsx';
 import {
@@ -14,7 +10,8 @@ import {
   verifyPassword,
   verifySessionToken,
 } from '../../lib/auth.mjs';
-import { initDatabase, recalculateAllActiveEnrollments, recalculateEnrollment } from '../../lib/db.mjs';
+import { asAsyncDb, closeAppDb, getAppDb } from '../../lib/db-adapter.mjs';
+import { recalculateAllActiveEnrollments, recalculateEnrollment } from '../../lib/db-recalc.mjs';
 import { generateQrSvg } from '../../lib/qr.mjs';
 import {
   addDays,
@@ -34,6 +31,7 @@ export {
   PERMISSION_CATALOG,
   ROLE_PERMISSIONS,
   SUPPORTED_BANKS,
+  asAsyncDb,
   buildVietQrPayload,
   calculateCourseSchedule,
   calculateDistanceMeters,
@@ -48,38 +46,12 @@ export {
   verifyPassword,
 };
 
-function resolveDbPath() {
-  return process.env.CENTER_DB_PATH || path.join(process.cwd(), 'data', 'center.sqlite');
-}
-
-const globalForDb = globalThis;
-
-export function getDb() {
-  const dbPath = resolveDbPath();
-  if (!globalForDb.__happyDaysDb || globalForDb.__happyDaysDbPath !== dbPath) {
-    if (globalForDb.__happyDaysDb) {
-      try {
-        globalForDb.__happyDaysDb.close();
-      } catch {
-        // ignore close error
-      }
-    }
-    globalForDb.__happyDaysDb = initDatabase(dbPath);
-    globalForDb.__happyDaysDbPath = dbPath;
-  }
-  return globalForDb.__happyDaysDb;
+export async function getDb() {
+  return getAppDb();
 }
 
 export function closeDb() {
-  if (globalForDb.__happyDaysDb) {
-    try {
-      globalForDb.__happyDaysDb.close();
-    } catch {
-      // ignore
-    }
-    globalForDb.__happyDaysDb = null;
-    globalForDb.__happyDaysDbPath = null;
-  }
+  return closeAppDb();
 }
 
 export function todayISO() {
@@ -91,8 +63,9 @@ export function nowTimeHM() {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
-export function getSettingsMap(db = getDb()) {
-  const rows = db.prepare('SELECT key, value FROM settings').all();
+export async function getSettingsMap(dbHandle = null) {
+  const db = dbHandle ? asAsyncDb(dbHandle) : await getDb();
+  const rows = await db.all('SELECT key, value FROM settings');
   const map = {};
   for (const r of rows) map[r.key] = r.value;
   return map;
@@ -109,19 +82,25 @@ export function getTeacherScopeId(user) {
   return user.teacher_id ? Number(user.teacher_id) : -1;
 }
 
-export function teacherTeachesStudent(db, teacherId, studentId) {
+export async function teacherTeachesStudent(dbHandle, teacherId, studentId) {
   if (!teacherId || Number(teacherId) <= 0 || !studentId) return false;
-  const row = db
-    .prepare('SELECT 1 as ok FROM enrollments WHERE teacher_id = ? AND student_id = ? LIMIT 1')
-    .get(Number(teacherId), Number(studentId));
+  const db = asAsyncDb(dbHandle);
+  const row = await db.get(
+    'SELECT 1 as ok FROM enrollments WHERE teacher_id = ? AND student_id = ? LIMIT 1',
+    Number(teacherId),
+    Number(studentId)
+  );
   return Boolean(row);
 }
 
-export function teacherOwnsEnrollment(db, teacherId, enrollmentId) {
+export async function teacherOwnsEnrollment(dbHandle, teacherId, enrollmentId) {
   if (!teacherId || Number(teacherId) <= 0 || !enrollmentId) return false;
-  const row = db
-    .prepare('SELECT 1 as ok FROM enrollments WHERE id = ? AND teacher_id = ? LIMIT 1')
-    .get(Number(enrollmentId), Number(teacherId));
+  const db = asAsyncDb(dbHandle);
+  const row = await db.get(
+    'SELECT 1 as ok FROM enrollments WHERE id = ? AND teacher_id = ? LIMIT 1',
+    Number(enrollmentId),
+    Number(teacherId)
+  );
   return Boolean(row);
 }
 
@@ -129,8 +108,9 @@ export function currentYear() {
   return String(new Date().getFullYear());
 }
 
-export function getRolePermissionOverrides(db = getDb()) {
-  const row = db.prepare("SELECT value FROM settings WHERE key = 'role_permissions_override'").get();
+export async function getRolePermissionOverrides(dbHandle = null) {
+  const db = dbHandle ? asAsyncDb(dbHandle) : await getDb();
+  const row = await db.get("SELECT value FROM settings WHERE key = 'role_permissions_override'");
   if (!row || !row.value) return {};
   try {
     const parsed = JSON.parse(row.value);
@@ -151,7 +131,7 @@ export function parseUserPermissionsOverride(rawJson) {
 }
 
 export async function getSessionUser(req) {
-  const db = getDb();
+  const db = await getDb();
   let token = '';
   if (req) {
     const authHeader = req.headers.get('authorization') || '';
@@ -163,11 +143,12 @@ export async function getSessionUser(req) {
   }
   const payload = verifySessionToken(token);
   if (!payload) return null;
-  const user = db
-    .prepare('SELECT id, username, full_name, role, department_scope, teacher_id, active, permissions_json FROM users WHERE id = ?')
-    .get(payload.id);
+  const user = await db.get(
+    'SELECT id, username, full_name, role, department_scope, teacher_id, active, permissions_json FROM users WHERE id = ?',
+    payload.id
+  );
   if (!user || !user.active) return null;
-  const roleOverrides = getRolePermissionOverrides(db);
+  const roleOverrides = await getRolePermissionOverrides(db);
   const userOverrides = parseUserPermissionsOverride(user.permissions_json);
   const permissions = resolveEffectivePermissions(user.role, roleOverrides, userOverrides);
   return {
@@ -193,8 +174,9 @@ export async function requireApiUser(req, permKey = null) {
   return { user };
 }
 
-export function nextCode(db, table, col, prefix) {
-  const rows = db.prepare(`SELECT ${col} as code FROM ${table} WHERE ${col} LIKE ?`).all(`${prefix}%`);
+export async function nextCode(dbHandle, table, col, prefix) {
+  const db = asAsyncDb(dbHandle);
+  const rows = await db.all(`SELECT ${col} as code FROM ${table} WHERE ${col} LIKE ?`, `${prefix}%`);
   let maxNum = 0;
   const existing = new Set();
   for (const r of rows) {
@@ -217,12 +199,13 @@ export function nextCode(db, table, col, prefix) {
   return candidate;
 }
 
-export function getScheduleEvents(fromISO, toISO, filters = {}, db = getDb()) {
+export async function getScheduleEvents(fromISO, toISO, filters = {}, dbHandle = null) {
+  const db = dbHandle ? asAsyncDb(dbHandle) : await getDb();
   const start = parseISODate(fromISO);
   const end = parseISODate(toISO);
   if (!start || !end) return [];
 
-  const holidays = db.prepare('SELECT * FROM holidays').all();
+  const holidays = await db.all('SELECT * FROM holidays');
   const holidayByDate = new Map();
   for (const h of holidays) holidayByDate.set(h.holiday_date, h);
 
@@ -249,15 +232,15 @@ export function getScheduleEvents(fromISO, toISO, filters = {}, db = getDb()) {
     params.push(filters.department);
   }
 
-  const enrollments = db.prepare(sql).all(...params);
-  const attRows = db
-    .prepare(
-      `SELECT a.*, t.short_name as att_teacher_name
-       FROM attendance a
-       LEFT JOIN teachers t ON t.id = a.teacher_id
-       WHERE a.session_date BETWEEN ? AND ?`
-    )
-    .all(fromISO, toISO);
+  const enrollments = await db.all(sql, ...params);
+  const attRows = await db.all(
+    `SELECT a.*, t.short_name as att_teacher_name
+     FROM attendance a
+     LEFT JOIN teachers t ON t.id = a.teacher_id
+     WHERE a.session_date BETWEEN ? AND ?`,
+    fromISO,
+    toISO
+  );
   const attMap = new Map();
   for (const a of attRows) attMap.set(`${a.enrollment_id}_${a.session_date}`, a);
 
@@ -349,7 +332,7 @@ export function getScheduleEvents(fromISO, toISO, filters = {}, db = getDb()) {
   for (const a of attRows) {
     const key = `${a.enrollment_id}_${a.session_date}`;
     if (seenKeys.has(key)) continue;
-    const enr = enrollments.find((e) => e.id === a.enrollment_id);
+    const enr = enrollments.find((e) => Number(e.id) === Number(a.enrollment_id));
     if (!enr) continue;
     events.push({
       enrollment_id: enr.id,
@@ -379,8 +362,8 @@ export function getScheduleEvents(fromISO, toISO, filters = {}, db = getDb()) {
   return events;
 }
 
-export function getDashboardData(user, requestedDept = '') {
-  const db = getDb();
+export async function getDashboardData(user, requestedDept = '') {
+  const db = await getDb();
   const today = todayISO();
   const teacherFilter = getTeacherScopeId(user);
   const forcedDept = getEffectiveDept(user);
@@ -405,12 +388,12 @@ export function getDashboardData(user, requestedDept = '') {
     params.push(deptFilter);
   }
 
-  const activeEnrollments = db.prepare(activeEnrollmentsSql).all(...params);
+  const activeEnrollments = await db.all(activeEnrollmentsSql, ...params);
   const enrolledStudentIds = new Set(activeEnrollments.map((e) => e.student_id));
   const totalProfileStudents =
     deptFilter || teacherFilter
       ? enrolledStudentIds.size
-      : db.prepare(`SELECT COUNT(*) as c FROM students WHERE status = 'Đang học'`).get().c;
+      : Number((await db.get(`SELECT COUNT(*) as c FROM students WHERE status = 'Đang học'`))?.c || 0);
   const totalStudents = enrolledStudentIds.size;
   const unenrolledStudentsCount = Math.max(0, totalProfileStudents - totalStudents);
 
@@ -436,7 +419,7 @@ export function getDashboardData(user, requestedDept = '') {
     .filter((e) => e.remaining_sessions <= 3 || (e.days_left !== null && e.days_left <= 5 && e.used_sessions > 0))
     .sort((a, b) => a.remaining_sessions - b.remaining_sessions || (a.days_left ?? 99) - (b.days_left ?? 99));
 
-  const rawTodaySessions = getScheduleEvents(today, today, { teacherId: teacherFilter, department: deptFilter });
+  const rawTodaySessions = await getScheduleEvents(today, today, { teacherId: teacherFilter, department: deptFilter }, db);
   const todaySessions = isTeacher
     ? rawTodaySessions.map((ev) => ({
         ...ev,
@@ -447,12 +430,12 @@ export function getDashboardData(user, requestedDept = '') {
       }))
     : rawTodaySessions;
   const lowStockCurriculums = deptFilter
-    ? db.prepare('SELECT * FROM curriculums WHERE stock <= min_stock AND department = ? ORDER BY stock ASC').all(deptFilter)
-    : db.prepare('SELECT * FROM curriculums WHERE stock <= min_stock ORDER BY stock ASC').all();
+    ? await db.all('SELECT * FROM curriculums WHERE stock <= min_stock AND department = ? ORDER BY stock ASC', deptFilter)
+    : await db.all('SELECT * FROM curriculums WHERE stock <= min_stock ORDER BY stock ASC');
 
   const pendingReviewsCount = teacherFilter
-    ? db.prepare("SELECT COUNT(*) as c FROM progress_notes WHERE teacher_id = ? AND approval_status IN ('pending', 'rejected')").get(teacherFilter).c
-    : db.prepare("SELECT COUNT(*) as c FROM progress_notes WHERE approval_status = 'pending'").get().c;
+    ? Number((await db.get("SELECT COUNT(*) as c FROM progress_notes WHERE teacher_id = ? AND approval_status IN ('pending', 'rejected')", teacherFilter))?.c || 0)
+    : Number((await db.get("SELECT COUNT(*) as c FROM progress_notes WHERE approval_status = 'pending'"))?.c || 0);
 
   const subjectStudentMap = new Map();
   const subjectCourseMap = new Map();
@@ -481,48 +464,51 @@ export function getDashboardData(user, requestedDept = '') {
          FROM invoices i JOIN students s ON s.id = i.student_id
          WHERE i.status != 'Đã thanh toán' ORDER BY i.due_date ASC LIMIT 8`;
 
-    const unpaidInvoices = deptFilter ? db.prepare(invBaseSql).all(deptFilter) : db.prepare(invBaseSql).all();
+    const unpaidInvoices = deptFilter ? await db.all(invBaseSql, deptFilter) : await db.all(invBaseSql);
 
-    const monthPayments = db
-      .prepare(
-        `SELECT p.amount, COALESCE(e.department, 'Giáo trình / Khác') as department
-         FROM payments p
-         JOIN invoices i ON i.id = p.invoice_id
-         LEFT JOIN enrollments e ON e.id = i.enrollment_id
-         WHERE p.paid_date LIKE ?`
-      )
-      .all(`${monthPrefix}%`);
+    const monthPayments = await db.all(
+      `SELECT p.amount, COALESCE(e.department, 'Giáo trình / Khác') as department
+       FROM payments p
+       JOIN invoices i ON i.id = p.invoice_id
+       LEFT JOIN enrollments e ON e.id = i.enrollment_id
+       WHERE p.paid_date LIKE ?`,
+      `${monthPrefix}%`
+    );
 
     const filteredMonthPayments = deptFilter ? monthPayments.filter((p) => p.department === deptFilter) : monthPayments;
     const walkinSales =
       !deptFilter || deptFilter === 'Âm nhạc'
-        ? db
-            .prepare(
-              `SELECT COALESCE(SUM(total_amount), 0) as s
-               FROM curriculum_sales
-               WHERE invoice_id IS NULL AND sale_date LIKE ?`
-            )
-            .get(`${monthPrefix}%`).s
-        : 0;
-    const monthCollected = filteredMonthPayments.reduce((s, p) => s + p.amount, 0) + walkinSales;
-
-    const debtRows = deptFilter
-      ? db
-          .prepare(
-            `SELECT COALESCE(SUM(i.total_amount - i.paid_amount), 0) as s
-             FROM invoices i
-             JOIN students s ON s.id = i.student_id
-             LEFT JOIN enrollments e ON e.id = i.enrollment_id
-             WHERE i.status != 'Đã thanh toán' AND COALESCE(e.department, s.department) IN (?, 'Cả hai')`
+        ? Number(
+            (
+              await db.get(
+                `SELECT COALESCE(SUM(total_amount), 0) as s
+                 FROM curriculum_sales
+                 WHERE invoice_id IS NULL AND sale_date LIKE ?`,
+                `${monthPrefix}%`
+              )
+            )?.s || 0
           )
-          .get(deptFilter).s
-      : db.prepare(`SELECT COALESCE(SUM(total_amount - paid_amount), 0) as s FROM invoices WHERE status != 'Đã thanh toán'`).get().s;
+        : 0;
+    const monthCollected = filteredMonthPayments.reduce((s, p) => s + Number(p.amount || 0), 0) + walkinSales;
 
-    const musicRev = monthPayments.filter((p) => p.department === 'Âm nhạc').reduce((s, p) => s + p.amount, 0);
-    const englishRev = monthPayments.filter((p) => p.department === 'Tiếng Anh').reduce((s, p) => s + p.amount, 0);
+    const debtRow = deptFilter
+      ? await db.get(
+          `SELECT COALESCE(SUM(i.total_amount - i.paid_amount), 0) as s
+           FROM invoices i
+           JOIN students s ON s.id = i.student_id
+           LEFT JOIN enrollments e ON e.id = i.enrollment_id
+           WHERE i.status != 'Đã thanh toán' AND COALESCE(e.department, s.department) IN (?, 'Cả hai')`,
+          deptFilter
+        )
+      : await db.get(`SELECT COALESCE(SUM(total_amount - paid_amount), 0) as s FROM invoices WHERE status != 'Đã thanh toán'`);
+    const debtRows = Number(debtRow?.s || 0);
+
+    const musicRev = monthPayments.filter((p) => p.department === 'Âm nhạc').reduce((s, p) => s + Number(p.amount || 0), 0);
+    const englishRev = monthPayments.filter((p) => p.department === 'Tiếng Anh').reduce((s, p) => s + Number(p.amount || 0), 0);
     const otherRev =
-      monthPayments.filter((p) => p.department !== 'Âm nhạc' && p.department !== 'Tiếng Anh').reduce((s, p) => s + p.amount, 0) +
-      walkinSales;
+      monthPayments
+        .filter((p) => p.department !== 'Âm nhạc' && p.department !== 'Tiếng Anh')
+        .reduce((s, p) => s + Number(p.amount || 0), 0) + walkinSales;
 
     financeSummary = { monthCollected, totalDebt: debtRows, unpaidInvoices, musicRev, englishRev, otherRev };
   }
@@ -550,189 +536,241 @@ export function getDashboardData(user, requestedDept = '') {
   };
 }
 
-export function getParentPortalData(token) {
-  const db = getDb();
-  const student = db
-    .prepare(
-      `SELECT s.*, b.name as branch_name, b.address as branch_address, b.phone as branch_phone
-       FROM students s
-       LEFT JOIN branches b ON b.id = s.branch_id
-       WHERE s.portal_token = ?`
-    )
-    .get(token);
+export async function getParentPortalData(token) {
+  const db = await getDb();
+  const student = await db.get(
+    `SELECT s.*, b.name as branch_name, b.address as branch_address, b.phone as branch_phone
+     FROM students s
+     LEFT JOIN branches b ON b.id = s.branch_id
+     WHERE s.portal_token = ?`,
+    token
+  );
   if (!student) return null;
 
-  const enrollments = db
-    .prepare(
-      `SELECT e.*, t.short_name as teacher_name, t.full_name as teacher_full_name, b.name as branch_name
-       FROM enrollments e
-       LEFT JOIN teachers t ON t.id = e.teacher_id
-       LEFT JOIN branches b ON b.id = e.branch_id
-       WHERE e.student_id = ?
-       ORDER BY CASE WHEN e.status = 'Đang học' THEN 0 ELSE 1 END, e.start_date DESC`
-    )
-    .all(student.id);
+  const enrollments = await db.all(
+    `SELECT e.*, t.short_name as teacher_name, t.full_name as teacher_full_name, b.name as branch_name
+     FROM enrollments e
+     LEFT JOIN teachers t ON t.id = e.teacher_id
+     LEFT JOIN branches b ON b.id = e.branch_id
+     WHERE e.student_id = ?
+     ORDER BY CASE WHEN e.status = 'Đang học' THEN 0 ELSE 1 END, e.start_date DESC`,
+    student.id
+  );
 
-  const attendance = db
-    .prepare(
-      `SELECT a.*, e.course_name, e.subject, e.department, t.short_name as teacher_name
-       FROM attendance a
-       JOIN enrollments e ON e.id = a.enrollment_id
-       LEFT JOIN teachers t ON t.id = a.teacher_id
-       WHERE a.student_id = ?
-       ORDER BY a.session_date DESC`
-    )
-    .all(student.id);
+  const attendance = await db.all(
+    `SELECT a.*, e.course_name, e.subject, e.department, t.short_name as teacher_name
+     FROM attendance a
+     JOIN enrollments e ON e.id = a.enrollment_id
+     LEFT JOIN teachers t ON t.id = a.teacher_id
+     WHERE a.student_id = ?
+     ORDER BY a.session_date DESC`,
+    student.id
+  );
 
-  const notes = db
-    .prepare(
-      `SELECT p.*, e.course_name, e.subject, e.department, t.short_name as teacher_name
-       FROM progress_notes p
-       LEFT JOIN enrollments e ON e.id = p.enrollment_id
-       LEFT JOIN teachers t ON t.id = p.teacher_id
-       WHERE p.student_id = ? AND COALESCE(p.approval_status, 'approved') = 'approved'
-       ORDER BY p.note_date DESC, p.id DESC`
-    )
-    .all(student.id);
+  const notes = await db.all(
+    `SELECT p.*, e.course_name, e.subject, e.department, t.short_name as teacher_name
+     FROM progress_notes p
+     LEFT JOIN enrollments e ON e.id = p.enrollment_id
+     LEFT JOIN teachers t ON t.id = p.teacher_id
+     WHERE p.student_id = ? AND COALESCE(p.approval_status, 'approved') = 'approved'
+     ORDER BY p.note_date DESC, p.id DESC`,
+    student.id
+  );
 
-  const homework = db
-    .prepare(
-      `SELECT h.*, e.course_name, e.subject, e.department, t.short_name as teacher_name
-       FROM homework h
-       LEFT JOIN enrollments e ON e.id = h.enrollment_id
-       LEFT JOIN teachers t ON t.id = h.teacher_id
-       WHERE h.student_id = ?
-       ORDER BY h.completed ASC, h.assigned_date DESC`
-    )
-    .all(student.id);
+  const homework = await db.all(
+    `SELECT h.*, e.course_name, e.subject, e.department, t.short_name as teacher_name
+     FROM homework h
+     LEFT JOIN enrollments e ON e.id = h.enrollment_id
+     LEFT JOIN teachers t ON t.id = h.teacher_id
+     WHERE h.student_id = ?
+     ORDER BY h.completed ASC, h.assigned_date DESC`,
+    student.id
+  );
 
-  const settings = getSettingsMap(db);
-  const invoices = db
-    .prepare(
-      `SELECT i.*, (i.total_amount - i.paid_amount) as balance,
-              COALESCE(NULLIF(i.course_start_date, ''), e.start_date, '') as course_start_date,
-              COALESCE(NULLIF(i.course_end_date, ''), e.expected_end_date, '') as course_end_date,
-              e.course_name
-       FROM invoices i
-       LEFT JOIN enrollments e ON e.id = i.enrollment_id
-       WHERE i.student_id = ?
-       ORDER BY i.created_at DESC`
-    )
-    .all(student.id)
-    .map((inv) => {
-      let vietqrSvg = '';
-      if (inv.balance > 0 && settings.bank_account) {
-        const payload = buildVietQrPayload({
-          bankCode: settings.bank_code || 'MB',
-          accountNo: settings.bank_account,
-          amount: inv.balance,
-          description: `${student.code} ${inv.invoice_no}`,
-        });
-        if (payload) {
-          try {
-            vietqrSvg = generateQrSvg(payload, { sizePx: 170, margin: 2 });
-          } catch {
-            vietqrSvg = '';
-          }
+  const settings = await getSettingsMap(db);
+  const rawInvoices = await db.all(
+    `SELECT i.*, (i.total_amount - i.paid_amount) as balance,
+            COALESCE(NULLIF(i.course_start_date, ''), e.start_date, '') as course_start_date,
+            COALESCE(NULLIF(i.course_end_date, ''), e.expected_end_date, '') as course_end_date,
+            e.course_name
+     FROM invoices i
+     LEFT JOIN enrollments e ON e.id = i.enrollment_id
+     WHERE i.student_id = ?
+     ORDER BY i.created_at DESC`,
+    student.id
+  );
+
+  const invoices = rawInvoices.map((inv) => {
+    let vietqrSvg = '';
+    if (inv.balance > 0 && settings.bank_account) {
+      const payload = buildVietQrPayload({
+        bankCode: settings.bank_code || 'MB',
+        accountNo: settings.bank_account,
+        amount: inv.balance,
+        description: `${student.code} ${inv.invoice_no}`,
+      });
+      if (payload) {
+        try {
+          vietqrSvg = generateQrSvg(payload, { sizePx: 170, margin: 2 });
+        } catch {
+          vietqrSvg = '';
         }
       }
-      return { ...inv, vietqrSvg };
-    });
+    }
+    return { ...inv, vietqrSvg };
+  });
 
-  const payments = db
-    .prepare(
-      `SELECT p.*, i.invoice_no, i.title as invoice_title
-       FROM payments p
-       JOIN invoices i ON i.id = p.invoice_id
-       WHERE i.student_id = ?
-       ORDER BY p.paid_date DESC`
-    )
-    .all(student.id);
+  const payments = await db.all(
+    `SELECT p.*, i.invoice_no, i.title as invoice_title
+     FROM payments p
+     JOIN invoices i ON i.id = p.invoice_id
+     WHERE i.student_id = ?
+     ORDER BY p.paid_date DESC`,
+    student.id
+  );
 
-  const holidays = db.prepare('SELECT * FROM holidays ORDER BY holiday_date ASC').all();
+  const holidays = await db.all('SELECT * FROM holidays ORDER BY holiday_date ASC');
 
   return { student, enrollments, attendance, notes, homework, invoices, payments, holidays, settings };
 }
 
-export function buildStyledExcelBuffer(mode = 'export', extraArgs = []) {
-  getDb(); // ensures DB & seed exist
-  const scriptPath = path.join(process.cwd(), 'scripts', 'excel_tools.py');
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hd-xlsx-'));
-  const outPath = path.join(tmpDir, `${mode}.xlsx`);
+export async function buildTemplateWorkbookBuffer() {
+  const wb = XLSX.utils.book_new();
+  const sampleStudents = [
+    {
+      STT: 1,
+      'MÃ HV': 'HV001',
+      'TÊN': 'An',
+      'HỌ VÀ TÊN HV': 'Lê Thụy Tâm An',
+      'NGÀY SINH': '2016-01-30',
+      'NĂM SINH': 2016,
+      'GIỚI TÍNH': 'Nữ',
+      'TÔN GIÁO': 'Công giáo',
+      'TÊN PHỤ HUYNH': 'Chị Diệu Trang',
+      'ĐIỆN THOẠI': '0909759026',
+      'CƠ SỞ': 'Happy Days',
+      'PHÂN MÔN': 'Âm nhạc',
+      'BỘ MÔN': 'Piano',
+      'HÌNH THỨC': 'Cá nhân',
+      'TRÌNH ĐỘ': 'SC 1',
+      'GIÁO TRÌNH': 'Adventures Level 1',
+      'NGÀY ĐỔI GT': todayISO(),
+      'KHÓA HỌC': 'Piano Cá nhân 12b_SC 1&2',
+      'GIÁO VIÊN': 'Sr Hà',
+      'NGÀY HỌC': '2,4',
+      'GIỜ HỌC': '17:00-17:45',
+      'NGÀY BẮT ĐẦU': todayISO(),
+      'SỐ BUỔI': 12,
+      'MỨC HP/BUỔI': 255000,
+      'MỨC HP': 3060000,
+      'GIẢM HP': 0,
+      'CÁC CUỘC THI & CHỨNG CHỈ': '',
+      'GHI CHÚ': '',
+    },
+  ];
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sampleStudents), 'DS HỌC VIÊN');
+  return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+}
 
-  try {
-    if (fs.existsSync(scriptPath)) {
-      execFileSync('python', [scriptPath, mode, outPath, resolveDbPath(), ...extraArgs.map(String)], { timeout: 15000 });
-      if (fs.existsSync(outPath)) {
-        return fs.readFileSync(outPath);
-      }
-    }
-  } catch (err) {
-    console.warn('Styled Python Excel export fallback to SheetJS:', err.message);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+export async function buildPayrollWorkbookBuffer(monthYm, teacherId = null) {
+  const db = await getDb();
+  const payroll = await computeTeacherPayroll(db, monthYm);
+  const filtered = teacherId ? payroll.filter((t) => Number(t.id) === Number(teacherId)) : payroll;
+  const wb = XLSX.utils.book_new();
+  const summaryRows = filtered.map((t, idx) => ({
+    STT: idx + 1,
+    'GIÁO VIÊN': t.full_name,
+    'TÊN GỌI': t.short_name,
+    'HÌNH THỨC LƯƠNG': t.pay_type === 'base_salary' ? 'Lương tháng' : 'Theo ca',
+    'SỐ CA DẠY': t.sessions_month,
+    'CA 1-1': t.shifts_1on1,
+    'CA 2HV': t.shifts_2hv,
+    'CA NHÓM': t.shifts_group,
+    'LƯƠNG CƠ BẢN': t.base_pay,
+    'THƯỞNG (+)': t.bonus_total,
+    'TRỪ (-)': t.deduction_total,
+    'THỰC NHẬN': t.estimated_pay,
+  }));
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), 'TỔNG HỢP LƯƠNG GV');
+
+  for (const t of filtered) {
+    const rows = (t.shifts_breakdown || []).map((sh, i) => ({
+      STT: i + 1,
+      NGÀY: sh.session_date,
+      'CA / GIỜ': sh.study_time,
+      'BỘ MÔN': sh.subject,
+      'HÌNH THỨC': sh.class_format,
+      'HỌC VIÊN': (sh.students || []).map((s) => s.student_name).join(', '),
+      'ĐƠN GIÁ CA': sh.rate,
+      'THÀNH TIỀN': sh.amount,
+    }));
+    const sheetName = String(t.short_name || `GV_${t.id}`).replace(/[\\/*?:[\]]/g, '').slice(0, 31) || `GV_${t.id}`;
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows.length ? rows : [{ 'GHI CHÚ': 'Không có ca dạy trong tháng' }]), sheetName);
   }
+  return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+}
 
+export async function buildStyledExcelBuffer(mode = 'export', extraArgs = []) {
+  if (mode === 'template') return buildTemplateWorkbookBuffer();
+  if (mode === 'payroll') {
+    const monthYm = extraArgs[0] || todayISO().slice(0, 7);
+    const teacherId = extraArgs[1] ? Number(extraArgs[1]) : null;
+    return buildPayrollWorkbookBuffer(monthYm, teacherId);
+  }
   return buildExcelWorkbookBuffer();
 }
 
-export function buildExcelWorkbookBuffer() {
-  const db = getDb();
+export async function buildExcelWorkbookBuffer() {
+  const db = await getDb();
   const wb = XLSX.utils.book_new();
 
-  const studentRows = db
-    .prepare(
-      `SELECT s.code as 'Mã HV', s.full_name as 'Họ và tên', s.short_name as 'Tên gọi', s.dob as 'Ngày sinh',
-              s.gender as 'Giới tính', s.parent_name as 'Phụ huynh', s.parent_phone as 'SĐT', b.name as 'Cơ sở',
-              e.department as 'Phân môn', e.subject as 'Bộ môn', e.course_name as 'Khóa học', e.level as 'Trình độ',
-              e.curriculum_name as 'Giáo trình', t.short_name as 'Giáo viên', e.study_days as 'Ngày học', e.study_time as 'Giờ học',
-              e.start_date as 'Bắt đầu', e.expected_end_date as 'Dự kiến KT', e.used_sessions as 'Đã học',
-              e.remaining_sessions as 'Còn lại', e.final_fee as 'Học phí', e.status as 'Trạng thái'
-       FROM students s
-       LEFT JOIN branches b ON b.id = s.branch_id
-       LEFT JOIN enrollments e ON e.student_id = s.id
-       LEFT JOIN teachers t ON t.id = e.teacher_id
-       ORDER BY s.code ASC`
-    )
-    .all();
+  const studentRows = await db.all(
+    `SELECT s.code as "Mã HV", s.full_name as "Họ và tên", s.short_name as "Tên gọi", s.dob as "Ngày sinh",
+            s.gender as "Giới tính", s.parent_name as "Phụ huynh", s.parent_phone as "SĐT", b.name as "Cơ sở",
+            e.department as "Phân môn", e.subject as "Bộ môn", e.course_name as "Khóa học", e.level as "Trình độ",
+            e.curriculum_name as "Giáo trình", t.short_name as "Giáo viên", e.study_days as "Ngày học", e.study_time as "Giờ học",
+            e.start_date as "Bắt đầu", e.expected_end_date as "Dự kiến KT", e.used_sessions as "Đã học",
+            e.remaining_sessions as "Còn lại", e.final_fee as "Học phí", e.status as "Trạng thái",
+            s.competitions_certificates as "Các cuộc thi & Chứng chỉ"
+     FROM students s
+     LEFT JOIN branches b ON b.id = s.branch_id
+     LEFT JOIN enrollments e ON e.student_id = s.id
+     LEFT JOIN teachers t ON t.id = e.teacher_id
+     ORDER BY s.code ASC`
+  );
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(studentRows), 'DS Hoc Vien');
 
-  const invoiceRows = db
-    .prepare(
-      `SELECT i.invoice_no as 'Số HĐ', s.code as 'Mã HV', s.full_name as 'Học viên', s.parent_phone as 'SĐT',
-              i.title as 'Nội dung', i.total_amount as 'Tổng tiền', i.paid_amount as 'Đã thu',
-              (i.total_amount - i.paid_amount) as 'Còn nợ', i.due_date as 'Hạn thu', i.status as 'Trạng thái'
-       FROM invoices i JOIN students s ON s.id = i.student_id ORDER BY i.id DESC`
-    )
-    .all();
+  const invoiceRows = await db.all(
+    `SELECT i.invoice_no as "Số HĐ", s.code as "Mã HV", s.full_name as "Học viên", s.parent_phone as "SĐT",
+            i.title as "Nội dung", i.total_amount as "Tổng tiền", i.paid_amount as "Đã thu",
+            (i.total_amount - i.paid_amount) as "Còn nợ", i.due_date as "Hạn thu", i.status as "Trạng thái"
+     FROM invoices i JOIN students s ON s.id = i.student_id ORDER BY i.id DESC`
+  );
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(invoiceRows), 'Hoc Phi Cong No');
 
-  const currRows = db
-    .prepare(
-      `SELECT name as 'Tên giáo trình', department as 'Phân môn', import_date as 'Ngày nhập',
-              sell_price as 'Giá bán', qty_in as 'SL nhập', qty_sold as 'SL bán', stock as 'Tồn kho', branch_name as 'Cơ sở'
-       FROM curriculums ORDER BY department, name`
-    )
-    .all();
+  const currRows = await db.all(
+    `SELECT name as "Tên giáo trình", department as "Phân môn", import_date as "Ngày nhập",
+            sell_price as "Giá bán", qty_in as "SL nhập", qty_sold as "SL bán", stock as "Tồn kho", branch_name as "Cơ sở"
+     FROM curriculums ORDER BY department, name`
+  );
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(currRows), 'Giao Trinh');
 
-  const attRows = db
-    .prepare(
-      `SELECT a.session_date as 'Ngày học', a.study_time as 'Giờ học', s.code as 'Mã HV', s.full_name as 'Học viên',
-              e.subject as 'Bộ môn', t.short_name as 'Giáo viên', a.status as 'Trạng thái', a.note as 'Ghi chú'
-       FROM attendance a
-       JOIN students s ON s.id = a.student_id
-       JOIN enrollments e ON e.id = a.enrollment_id
-       LEFT JOIN teachers t ON t.id = a.teacher_id
-       ORDER BY a.session_date DESC`
-    )
-    .all();
+  const attRows = await db.all(
+    `SELECT a.session_date as "Ngày học", a.study_time as "Giờ học", s.code as "Mã HV", s.full_name as "Học viên",
+            e.subject as "Bộ môn", t.short_name as "Giáo viên", a.status as "Trạng thái", a.note as "Ghi chú"
+     FROM attendance a
+     JOIN students s ON s.id = a.student_id
+     JOIN enrollments e ON e.id = a.enrollment_id
+     LEFT JOIN teachers t ON t.id = a.teacher_id
+     ORDER BY a.session_date DESC`
+  );
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(attRows), 'Diem Danh');
 
   return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
 }
 
-export function getEnrichedStudentsForUser(db, user, filters = {}) {
+export async function getEnrichedStudentsForUser(dbHandle, user, filters = {}) {
+  const db = asAsyncDb(dbHandle);
   const forcedDept = getEffectiveDept(user);
   const dept = forcedDept || filters.department || '';
   const branchId = filters.branch_id || '';
@@ -742,23 +780,19 @@ export function getEnrichedStudentsForUser(db, user, filters = {}) {
   const teacherScopeId = getTeacherScopeId(user);
   const teacherIdParam = isTeacher ? String(teacherScopeId) : filters.teacher_id || '';
 
-  const students = db
-    .prepare(
-      `SELECT s.*, b.name as branch_name
-       FROM students s
-       LEFT JOIN branches b ON b.id = s.branch_id
-       ORDER BY s.id DESC`
-    )
-    .all();
+  const students = await db.all(
+    `SELECT s.*, b.name as branch_name
+     FROM students s
+     LEFT JOIN branches b ON b.id = s.branch_id
+     ORDER BY s.id DESC`
+  );
 
-  const enrollments = db
-    .prepare(
-      `SELECT e.*, t.short_name as teacher_name
-       FROM enrollments e
-       LEFT JOIN teachers t ON t.id = e.teacher_id
-       ORDER BY CASE WHEN e.status = 'Đang học' THEN 0 ELSE 1 END, e.id DESC`
-    )
-    .all();
+  const enrollments = await db.all(
+    `SELECT e.*, t.short_name as teacher_name
+     FROM enrollments e
+     LEFT JOIN teachers t ON t.id = e.teacher_id
+     ORDER BY CASE WHEN e.status = 'Đang học' THEN 0 ELSE 1 END, e.id DESC`
+  );
 
   const enrollMap = new Map();
   const totalEnrollCount = new Map();
@@ -772,15 +806,13 @@ export function getEnrichedStudentsForUser(db, user, filters = {}) {
 
   const debtMap = new Map();
   if (!isTeacher) {
-    const invRows = db
-      .prepare(
-        `SELECT i.student_id, COALESCE(e.department, 'Chung') as department,
-                SUM(i.total_amount) as total_billed, SUM(i.paid_amount) as total_paid
-         FROM invoices i
-         LEFT JOIN enrollments e ON e.id = i.enrollment_id
-         GROUP BY i.student_id, COALESCE(e.department, 'Chung')`
-      )
-      .all();
+    const invRows = await db.all(
+      `SELECT i.student_id, COALESCE(e.department, 'Chung') as department,
+              SUM(i.total_amount) as total_billed, SUM(i.paid_amount) as total_paid
+       FROM invoices i
+       LEFT JOIN enrollments e ON e.id = i.enrollment_id
+       GROUP BY i.student_id, COALESCE(e.department, 'Chung')`
+    );
     for (const r of invRows) {
       if (forcedDept && r.department !== forcedDept && r.department !== 'Chung') continue;
       const prev = debtMap.get(r.student_id) || { billed: 0, paid: 0 };
@@ -895,37 +927,11 @@ export function buildFilteredStudentsExcelBuffer(students) {
 
   const ws = XLSX.utils.json_to_sheet(rows);
   ws['!cols'] = [
-    { wch: 5 },  // STT
-    { wch: 10 }, // MA HV
-    { wch: 12 }, // TEN
-    { wch: 24 }, // HO VA TEN
-    { wch: 12 }, // NGAY SINH
-    { wch: 10 }, // NAM SINH
-    { wch: 10 }, // GIOI TINH
-    { wch: 12 }, // TON GIAO
-    { wch: 20 }, // PHU HUYNH
-    { wch: 14 }, // SDT
-    { wch: 14 }, // CO SO
-    { wch: 12 }, // BO MON
-    { wch: 11 }, // HINH THUC
-    { wch: 12 }, // TRINH DO
-    { wch: 24 }, // GIAO TRINH
-    { wch: 26 }, // KHOA HOC
-    { wch: 15 }, // GIAO VIEN
-    { wch: 10 }, // NGAY HOC
-    { wch: 13 }, // GIO HOC
-    { wch: 13 }, // NGAY BD
-    { wch: 13 }, // DU KIEN KT
-    { wch: 9 },  // SO BUOI
-    { wch: 9 },  // DA HOC
-    { wch: 16 }, // SO BUOI CON LAI
-    { wch: 13 }, // MUC HP
-    { wch: 12 }, // GIAM HP
-    { wch: 13 }, // THANH TIEN
-    { wch: 13 }, // CONG NO
-    { wch: 13 }, // TRANG THAI
-    { wch: 28 }, // CAC CUOC THI & CHUNG CHI
-    { wch: 24 }, // GHI CHU
+    { wch: 5 },  { wch: 10 }, { wch: 12 }, { wch: 24 }, { wch: 12 }, { wch: 10 },
+    { wch: 10 }, { wch: 12 }, { wch: 20 }, { wch: 14 }, { wch: 14 }, { wch: 12 },
+    { wch: 11 }, { wch: 12 }, { wch: 24 }, { wch: 26 }, { wch: 15 }, { wch: 10 },
+    { wch: 13 }, { wch: 13 }, { wch: 13 }, { wch: 9 },  { wch: 9 },  { wch: 16 },
+    { wch: 13 }, { wch: 12 }, { wch: 13 }, { wch: 13 }, { wch: 13 }, { wch: 28 }, { wch: 24 },
   ];
   XLSX.utils.book_append_sheet(wb, ws, 'DS HOC VIEN');
   return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
@@ -982,7 +988,6 @@ function readSheetObjects(wb, sheetNames) {
     const ws = wb.Sheets[name];
     if (!ws) continue;
     const matrix = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
-    // Find header row dynamically (handles DSHV Happy Days.xlsx where header is row 4!)
     let headerIdx = 0;
     for (let i = 0; i < Math.min(matrix.length, 8); i++) {
       const joined = matrix[i].map((c) => String(c).toUpperCase()).join('|');
@@ -1013,9 +1018,9 @@ function readSheetObjects(wb, sheetNames) {
   return null;
 }
 
-export function importStudentsFromExcelBuffer(buffer, options = {}) {
+export async function importStudentsFromExcelBuffer(buffer, options = {}) {
   const { allowTeachers = true } = options;
-  const db = getDb();
+  const db = await getDb();
   const wb = XLSX.read(buffer, { type: 'buffer' });
   const summary = {
     importedStudents: 0,
@@ -1032,10 +1037,7 @@ export function importStudentsFromExcelBuffer(buffer, options = {}) {
   const khSheet = readSheetObjects(wb, ['KHÓA HỌC', 'KHOA HOC']);
   if (khSheet) {
     const existingCourseKeys = new Set(
-      db
-        .prepare('SELECT name FROM courses')
-        .all()
-        .map((c) => String(c.name || '').replace(/\s+/g, ' ').trim().toLowerCase())
+      (await db.all('SELECT name FROM courses')).map((c) => String(c.name || '').replace(/\s+/g, ' ').trim().toLowerCase())
     );
     for (const r of khSheet.rows) {
       const name = String(pickCol(r, ['TÊN KHÓA HỌC', 'TÊN KHOÁ HỌC'])).replace(/\s+/g, ' ').trim();
@@ -1049,7 +1051,8 @@ export function importStudentsFromExcelBuffer(buffer, options = {}) {
       const sess = Math.max(1, Number(pickCol(r, ['SỐ BUỔI'])) || 12);
       const price = Math.max(0, Number(pickCol(r, ['GIÁ KHÓA HỌC'])) || 0);
       const dur = Math.max(15, Number(pickCol(r, ['THỜI LƯỢNG'])) || 60);
-      db.prepare('INSERT INTO courses (name, department, subject, class_format, level, sessions_count, price, duration_minutes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+      await db.run(
+        'INSERT INTO courses (name, department, subject, class_format, level, sessions_count, price, duration_minutes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         name, dept, subj, fmt, lvl, sess, price, dur
       );
       existingCourseKeys.add(normKey);
@@ -1057,21 +1060,20 @@ export function importStudentsFromExcelBuffer(buffer, options = {}) {
     }
   }
 
-  // 2. Import GIÁO VIÊN if present (Admin only when allowTeachers is true)
+  // 2. Import GIÁO VIÊN if present
   const gvSheet = allowTeachers ? readSheetObjects(wb, ['GIÁO VIÊN', 'GIAO VIEN']) : null;
   if (gvSheet) {
     for (const r of gvSheet.rows) {
       const fullName = String(pickCol(r, ['HỌ VÀ TÊN'])).trim();
       const shortName = String(pickCol(r, ['TÊN GỌI', 'TÊN GV']) || fullName).trim();
       if (!fullName) continue;
-      const exists = db.prepare('SELECT id FROM teachers WHERE full_name = ? OR short_name = ?').get(fullName, shortName);
+      const exists = await db.get('SELECT id FROM teachers WHERE full_name = ? OR short_name = ?', fullName, shortName);
       if (exists) continue;
       const dept = String(pickCol(r, ['PHÂN MÔN']) || 'Âm nhạc').trim();
       const rateRaw = String(pickCol(r, ['MỨC LƯƠNG', 'ĐƠN GIÁ']) || '80000').replace(/[^\d]/g, '');
       const rate = Number(rateRaw) || 80000;
-      db.prepare(
-        'INSERT INTO teachers (full_name, short_name, department, subjects, phone, email, work_days, periods_note, pay_type, rate_amount, work_history, branch_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-      ).run(
+      await db.run(
+        'INSERT INTO teachers (full_name, short_name, department, subjects, phone, email, work_days, periods_note, pay_type, rate_amount, work_history, branch_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         fullName,
         shortName,
         dept,
@@ -1093,9 +1095,7 @@ export function importStudentsFromExcelBuffer(buffer, options = {}) {
   const gtSheet = readSheetObjects(wb, ['GIÁO TRÌNH', 'GIAO TRINH']);
   if (gtSheet) {
     const normCurrKey = (s) => String(s || '').replace(/\s+/g, '').toLowerCase();
-    const existingCurrKeys = new Set(
-      db.prepare('SELECT name FROM curriculums').all().map((c) => normCurrKey(c.name))
-    );
+    const existingCurrKeys = new Set((await db.all('SELECT name FROM curriculums')).map((c) => normCurrKey(c.name)));
     for (const r of gtSheet.rows) {
       const name = String(pickCol(r, ['TÊN HỌC CỤ'])).replace(/\s+/g, ' ').trim();
       if (!name) continue;
@@ -1104,9 +1104,8 @@ export function importStudentsFromExcelBuffer(buffer, options = {}) {
       const qtyIn = Math.max(0, Number(pickCol(r, ['SL NHẬP'])) || 0);
       const qtySold = Math.max(0, Number(pickCol(r, ['SL ĐÃ BÁN'])) || 0);
       const stock = Math.max(0, Number(pickCol(r, ['TỒN KHO'])) || (qtyIn - qtySold));
-      db.prepare(
-        'INSERT INTO curriculums (name, department, import_date, cost_price, sell_price, qty_in, qty_sold, stock, min_stock, branch_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 5, ?)'
-      ).run(
+      await db.run(
+        'INSERT INTO curriculums (name, department, import_date, cost_price, sell_price, qty_in, qty_sold, stock, min_stock, branch_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 5, ?)',
         name,
         String(pickCol(r, ['PHÂN MÔN']) || 'Âm nhạc').trim(),
         String(pickCol(r, ['NGÀY NHẬP', 'NGÀY']) || todayISO()).trim(),
@@ -1129,19 +1128,19 @@ export function importStudentsFromExcelBuffer(buffer, options = {}) {
       const d = normalizeDateFlexible(pickCol(r, ['NGÀY NGHỈ']));
       const nm = String(pickCol(r, ['TÊN DỊP LỄ']) || '').trim();
       if (!d || !nm) continue;
-      db.prepare('INSERT OR IGNORE INTO holidays (holiday_date, name) VALUES (?, ?)').run(d, nm);
+      await db.run('INSERT INTO holidays (holiday_date, name) VALUES (?, ?) ON CONFLICT (holiday_date) DO NOTHING', d, nm);
       summary.importedHolidays += 1;
     }
   }
 
-  // 5. Import DS HỌC VIÊN / DS HỌC VIÊN Full
+  // 5. Import DS HỌC VIÊN
   const hvSheet = readSheetObjects(wb, ['DS HỌC VIÊN', 'DS HỌC VIÊN Full', wb.SheetNames[0]]);
   if (hvSheet) {
     summary.sheetName = hvSheet.name;
-    const branches = db.prepare('SELECT id, name FROM branches').all();
-    const teachers = db.prepare('SELECT id, short_name, full_name FROM teachers').all();
-    const courses = db.prepare('SELECT * FROM courses').all();
-    const holidays = db.prepare('SELECT holiday_date FROM holidays').all().map((h) => h.holiday_date);
+    const branches = await db.all('SELECT id, name FROM branches');
+    const teachers = await db.all('SELECT id, short_name, full_name FROM teachers');
+    const courses = await db.all('SELECT * FROM courses');
+    const holidays = (await db.all('SELECT holiday_date FROM holidays')).map((h) => h.holiday_date);
 
     for (const r of hvSheet.rows) {
       const fullName = String(pickCol(r, ['HỌ VÀ TÊN HV', 'HỌ VÀ TÊN', 'FULL_NAME'])).trim();
@@ -1162,23 +1161,21 @@ export function importStudentsFromExcelBuffer(buffer, options = {}) {
       const branchText = String(pickCol(r, ['CƠ SỞ']) || '').trim().toLowerCase();
       const branch = branches.find((b) => branchText && b.name.toLowerCase().includes(branchText)) || branches[0];
 
-      let student = db.prepare('SELECT * FROM students WHERE full_name = ?').get(fullName);
+      let student = await db.get('SELECT * FROM students WHERE full_name = ?', fullName);
       if (!student) {
-        const code = nextCode(db, 'students', 'code', 'HV');
+        const code = await nextCode(db, 'students', 'code', 'HV');
         const token = generatePortalToken('ph');
-        const info = db
-          .prepare(
-            `INSERT INTO students (code, short_name, full_name, dob, birth_year, gender, religion, parent_name, parent_phone, branch_id, portal_token, notes, competitions_certificates)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          )
-          .run(code, shortName, fullName, dob, birthYear, gender, religion, parentName, parentPhone, branch ? branch.id : 1, token, notes, competitionsCertificates);
-        student = db.prepare('SELECT * FROM students WHERE id = ?').get(info.lastInsertRowid);
+        const info = await db.run(
+          `INSERT INTO students (code, short_name, full_name, dob, birth_year, gender, religion, parent_name, parent_phone, branch_id, portal_token, notes, competitions_certificates)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          code, shortName, fullName, dob, birthYear, gender, religion, parentName, parentPhone, branch ? branch.id : 1, token, notes, competitionsCertificates
+        );
+        student = await db.get('SELECT * FROM students WHERE id = ?', info.lastInsertRowid);
         summary.importedStudents += 1;
       } else {
         summary.skipped += 1;
       }
 
-      // Create enrollment if course/subject is provided and student doesn't already have that exact active course
       const subject = String(pickCol(r, ['BỘ MÔN']) || '').trim();
       const courseInput = String(pickCol(r, ['KHÓA HỌC']) || '').trim();
       if (subject || courseInput) {
@@ -1187,7 +1184,7 @@ export function importStudentsFromExcelBuffer(buffer, options = {}) {
         const englishSubjects = ['phonics', 'starters', 'movers', 'flyers', 'giao tiếp', 'ielts', 'tiếng anh'];
         const department =
           deptRaw ||
-          (matchedCourse?.department) ||
+          matchedCourse?.department ||
           (englishSubjects.some((k) => `${subject} ${courseInput}`.toLowerCase().includes(k)) ? 'Tiếng Anh' : 'Âm nhạc');
         const finalSubject = subject || matchedCourse?.subject || 'Piano';
         const classFormat = String(pickCol(r, ['HÌNH THỨC']) || matchedCourse?.class_format || 'Cá nhân').trim();
@@ -1205,9 +1202,11 @@ export function importStudentsFromExcelBuffer(buffer, options = {}) {
         const startDate = normalizeDateFlexible(pickCol(r, ['NGÀY BẮT ĐẦU', 'NGÀY ĐỔI GT'])) || todayISO();
         const courseName = courseInput && courseInput !== 'Theo sheet' ? courseInput : matchedCourse?.name || `${finalSubject} ${classFormat} ${totalSessions}b`;
 
-        const dupEnr = db
-          .prepare("SELECT id FROM enrollments WHERE student_id = ? AND course_name = ? AND status = 'Đang học'")
-          .get(student.id, courseName);
+        const dupEnr = await db.get(
+          "SELECT id FROM enrollments WHERE student_id = ? AND course_name = ? AND status = 'Đang học'",
+          student.id,
+          courseName
+        );
 
         if (!dupEnr) {
           const { expectedEndDate } = calculateCourseSchedule({
@@ -1217,48 +1216,47 @@ export function importStudentsFromExcelBuffer(buffer, options = {}) {
             holidays,
             excusedCount: 0,
           });
-          const enrInfo = db
-            .prepare(
-              `INSERT INTO enrollments (
-                student_id, course_id, teacher_id, branch_id, department, subject, class_format, level,
-                curriculum_name, course_name, is_custom_sessions, total_sessions, remaining_sessions,
-                fee_per_session, tuition_fee, discount_amount, final_fee, study_days, study_time, room,
-                start_date, expected_end_date
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`
-            )
-            .run(
-              student.id,
-              matchedCourse ? matchedCourse.id : null,
-              matchedTeacher ? matchedTeacher.id : null,
-              branch ? branch.id : 1,
-              department,
-              finalSubject,
-              classFormat,
-              level,
-              curriculumName,
-              courseName,
-              totalSessions,
-              totalSessions,
-              perSession,
-              rawTuition,
-              discount,
-              finalFee,
-              studyDays,
-              studyTime,
-              startDate,
-              expectedEndDate
-            );
+          const enrInfo = await db.run(
+            `INSERT INTO enrollments (
+              student_id, course_id, teacher_id, branch_id, department, subject, class_format, level,
+              curriculum_name, course_name, is_custom_sessions, total_sessions, remaining_sessions,
+              fee_per_session, tuition_fee, discount_amount, final_fee, study_days, study_time, room,
+              start_date, expected_end_date
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`,
+            student.id,
+            matchedCourse ? matchedCourse.id : null,
+            matchedTeacher ? matchedTeacher.id : null,
+            branch ? branch.id : 1,
+            department,
+            finalSubject,
+            classFormat,
+            level,
+            curriculumName,
+            courseName,
+            totalSessions,
+            totalSessions,
+            perSession,
+            rawTuition,
+            discount,
+            finalFee,
+            studyDays,
+            studyTime,
+            startDate,
+            expectedEndDate
+          );
           if (curriculumName && curriculumName !== 'Theo sheet') {
-            db.prepare('INSERT INTO curriculum_history (student_id, enrollment_id, curriculum_name, level, changed_date, note) VALUES (?, ?, ?, ?, ?, ?)').run(
+            await db.run(
+              'INSERT INTO curriculum_history (student_id, enrollment_id, curriculum_name, level, changed_date, note) VALUES (?, ?, ?, ?, ?, ?)',
               student.id, enrInfo.lastInsertRowid, curriculumName, level, startDate, 'Import từ Excel'
             );
           }
           if (finalFee > 0) {
-            const invNo = nextCode(db, 'invoices', 'invoice_no', `HP-${currentYear()}-`);
-            db.prepare(
+            const invNo = await nextCode(db, 'invoices', 'invoice_no', `HP-${currentYear()}-`);
+            await db.run(
               `INSERT INTO invoices (invoice_no, student_id, enrollment_id, title, items_json, total_amount, paid_amount, due_date, status, note)
-               VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'Chưa thu', 'Tạo từ import Excel')`
-            ).run(invNo, student.id, enrInfo.lastInsertRowid, `Học phí ${courseName}`, JSON.stringify([{ name: courseName, qty: 1, price: finalFee }]), finalFee, startDate);
+               VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'Chưa thu', 'Tạo từ import Excel')`,
+              invNo, student.id, enrInfo.lastInsertRowid, `Học phí ${courseName}`, JSON.stringify([{ name: courseName, qty: 1, price: finalFee }]), finalFee, startDate
+            );
           }
           summary.importedEnrollments += 1;
         }
@@ -1269,24 +1267,29 @@ export function importStudentsFromExcelBuffer(buffer, options = {}) {
   return summary;
 }
 
-export function checkCandidateConflicts(candidate) {
-  const db = getDb();
-  const active = db
-    .prepare(
-      `SELECT e.*, s.full_name as student_name
-       FROM enrollments e
-       JOIN students s ON s.id = e.student_id
-       WHERE e.status = 'Đang học'`
-    )
-    .all();
+export async function checkCandidateConflicts(candidate) {
+  const db = await getDb();
+  const active = await db.all(
+    `SELECT e.*, s.full_name as student_name
+     FROM enrollments e
+     JOIN students s ON s.id = e.student_id
+     WHERE e.status = 'Đang học'`
+  );
   return findScheduleConflicts(active, candidate);
 }
 
-export function logStudentHistory(db, { studentId, enrollmentId = null, changeType = 'Hồ sơ', title, detail = '', changedBy = '' }) {
+export async function logStudentHistory(dbHandle, { studentId, enrollmentId = null, changeType = 'Hồ sơ', title, detail = '', changedBy = '' }) {
   if (!studentId || !title) return;
-  db.prepare(
-    'INSERT INTO student_history (student_id, enrollment_id, change_type, title, detail, changed_by) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(Number(studentId), enrollmentId ? Number(enrollmentId) : null, changeType, title, detail, changedBy || '');
+  const db = asAsyncDb(dbHandle);
+  await db.run(
+    'INSERT INTO student_history (student_id, enrollment_id, change_type, title, detail, changed_by) VALUES (?, ?, ?, ?, ?, ?)',
+    Number(studentId),
+    enrollmentId ? Number(enrollmentId) : null,
+    changeType,
+    title,
+    detail,
+    changedBy || ''
+  );
 }
 
 function parseClockMinutes(hm) {
@@ -1313,14 +1316,14 @@ export function resolveTeacherShiftRate(teacher, classFormat) {
   return base;
 }
 
-export function enrichCheckinsWithShiftStatus(db, checkins) {
+export async function enrichCheckinsWithShiftStatus(dbHandle, checkins) {
+  const db = asAsyncDb(dbHandle);
   const today = todayISO();
   const cache = new Map();
-  const getDayShifts = (teacherId, isoDate) => {
+  const getDayShifts = async (teacherId, isoDate) => {
     const k = `${teacherId}_${isoDate}`;
     if (!cache.has(k)) {
-      const evs = getScheduleEvents(isoDate, isoDate, { teacherId }, db);
-      // Group events into distinct shifts for that teacher on that day
+      const evs = await getScheduleEvents(isoDate, isoDate, { teacherId }, db);
       const seen = new Set();
       let minStart = Infinity;
       let maxEnd = -Infinity;
@@ -1346,8 +1349,9 @@ export function enrichCheckinsWithShiftStatus(db, checkins) {
     return cache.get(k);
   };
 
-  return (checkins || []).map((c) => {
-    const dayInfo = getDayShifts(c.teacher_id, c.checkin_date);
+  const results = [];
+  for (const c of checkins || []) {
+    const dayInfo = await getDayShifts(c.teacher_id, c.checkin_date);
     const inMin = parseClockMinutes(c.checkin_time);
     const outMin = parseClockMinutes(c.checkout_time);
     let lateMinutes = 0;
@@ -1380,7 +1384,7 @@ export function enrichCheckinsWithShiftStatus(db, checkins) {
       }
     }
 
-    return {
+    results.push({
       ...c,
       scheduled_shifts_count: dayInfo.shiftCount,
       scheduled_window: dayInfo.windowLabel,
@@ -1388,78 +1392,74 @@ export function enrichCheckinsWithShiftStatus(db, checkins) {
       early_leave_minutes: earlyLeaveMinutes,
       shift_status: shiftStatus,
       shift_status_level: shiftStatusLevel,
-    };
-  });
+    });
+  }
+  return results;
 }
 
-export function computeTeacherPayroll(db, monthYm, forcedDept = null) {
+export async function computeTeacherPayroll(dbHandle, monthYm, forcedDept = null) {
+  const db = asAsyncDb(dbHandle);
   const month = String(monthYm || todayISO().slice(0, 7)).slice(0, 7);
-  const settings = getSettingsMap(db);
+  const settings = await getSettingsMap(db);
   const globalPayOnAbsentTh1 = settings.pay_teacher_on_absent_th1 === '1' ? 1 : 0;
 
   const teachers = forcedDept
-    ? db
-        .prepare(
-          `SELECT t.*, b.name as branch_name,
-                  (SELECT COUNT(*) FROM enrollments e WHERE e.teacher_id = t.id AND e.status = 'Đang học' AND e.department = ?) as active_students
-           FROM teachers t
-           LEFT JOIN branches b ON b.id = t.branch_id
-           WHERE t.department IN (?, 'Cả hai')
-           ORDER BY t.short_name ASC`
-        )
-        .all(forcedDept, forcedDept)
-    : db
-        .prepare(
-          `SELECT t.*, b.name as branch_name,
-                  (SELECT COUNT(*) FROM enrollments e WHERE e.teacher_id = t.id AND e.status = 'Đang học') as active_students
-           FROM teachers t
-           LEFT JOIN branches b ON b.id = t.branch_id
-           ORDER BY t.short_name ASC`
-        )
-        .all();
+    ? await db.all(
+        `SELECT t.*, b.name as branch_name,
+                (SELECT COUNT(*) FROM enrollments e WHERE e.teacher_id = t.id AND e.status = 'Đang học' AND e.department = ?) as active_students
+         FROM teachers t
+         LEFT JOIN branches b ON b.id = t.branch_id
+         WHERE t.department IN (?, 'Cả hai')
+         ORDER BY t.short_name ASC`,
+        forcedDept,
+        forcedDept
+      )
+    : await db.all(
+        `SELECT t.*, b.name as branch_name,
+                (SELECT COUNT(*) FROM enrollments e WHERE e.teacher_id = t.id AND e.status = 'Đang học') as active_students
+         FROM teachers t
+         LEFT JOIN branches b ON b.id = t.branch_id
+         ORDER BY t.short_name ASC`
+      );
 
-  const checkins = db
-    .prepare(
-      `SELECT c.*, t.short_name as teacher_name, b.name as branch_name
-       FROM teacher_checkins c
-       JOIN teachers t ON t.id = c.teacher_id
-       LEFT JOIN branches b ON b.id = c.branch_id
-       WHERE c.checkin_date LIKE ?
-       ORDER BY c.checkin_date DESC, c.checkin_time DESC`
-    )
-    .all(`${month}%`);
+  const checkins = await db.all(
+    `SELECT c.*, t.short_name as teacher_name, b.name as branch_name
+     FROM teacher_checkins c
+     JOIN teachers t ON t.id = c.teacher_id
+     LEFT JOIN branches b ON b.id = c.branch_id
+     WHERE c.checkin_date LIKE ?
+     ORDER BY c.checkin_date DESC, c.checkin_time DESC`,
+    `${month}%`
+  );
 
-  const attRows = db
-    .prepare(
-      `SELECT a.id, a.teacher_id, a.student_id, a.enrollment_id, a.session_date,
-              COALESCE(NULLIF(a.study_time, ''), e.study_time, '') as study_time,
-              a.status, a.count_teacher_pay,
-              s.code as student_code, s.full_name as student_name,
-              e.course_name, e.subject, e.class_format
-       FROM attendance a
-       JOIN students s ON s.id = a.student_id
-       JOIN enrollments e ON e.id = a.enrollment_id
-       WHERE a.session_date LIKE ?
-         AND (
-           a.status IN ('present', 'makeup')
-           OR (a.status = 'absent' AND (a.count_teacher_pay = 1 OR (a.count_teacher_pay IS NULL AND ? = 1)))
-         )
-       ORDER BY a.session_date ASC, study_time ASC, a.id ASC`
-    )
-    .all(`${month}%`, globalPayOnAbsentTh1);
+  const attRows = await db.all(
+    `SELECT a.id, a.teacher_id, a.student_id, a.enrollment_id, a.session_date,
+            COALESCE(NULLIF(a.study_time, ''), e.study_time, '') as study_time,
+            a.status, a.count_teacher_pay,
+            s.code as student_code, s.full_name as student_name,
+            e.course_name, e.subject, e.class_format
+     FROM attendance a
+     JOIN students s ON s.id = a.student_id
+     JOIN enrollments e ON e.id = a.enrollment_id
+     WHERE a.session_date LIKE ?
+       AND (
+         a.status IN ('present', 'makeup')
+         OR (a.status = 'absent' AND (a.count_teacher_pay = 1 OR (a.count_teacher_pay IS NULL AND ? = 1)))
+       )
+     ORDER BY a.session_date ASC, study_time ASC, a.id ASC`,
+    `${month}%`,
+    globalPayOnAbsentTh1
+  );
 
-  const adjustments = db
-    .prepare('SELECT * FROM teacher_salary_adjustments WHERE month_ym = ? ORDER BY id DESC')
-    .all(month);
+  const adjustments = await db.all('SELECT * FROM teacher_salary_adjustments WHERE month_ym = ? ORDER BY id DESC', month);
 
   return teachers.map((t) => {
-    const tCheckins = checkins.filter((c) => c.teacher_id === t.id);
+    const tCheckins = checkins.filter((c) => Number(c.teacher_id) === Number(t.id));
     const checkinDays = new Set(tCheckins.map((c) => c.checkin_date)).size;
     const checkinSessions = tCheckins.length;
 
     const tAtt = attRows.filter((a) => Number(a.teacher_id) === Number(t.id));
 
-    // Group attendance rows into actual teaching shifts (so 2HV / Nhóm classes with multiple students = 1 shift)
     const shiftMap = new Map();
     for (const a of tAtt) {
       const timeKey = normalizeShiftTimeKey(a.study_time);
@@ -1504,7 +1504,6 @@ export function computeTeacherPayroll(db, monthYm, forcedDept = null) {
     const shifts2hv = shiftsBreakdown.filter((sh) => sh.class_format === '2HV').length;
     const shiftsGroup = shiftsBreakdown.filter((sh) => sh.class_format === 'Nhóm').length;
 
-    // Keep per-student summary (for reporting & backward compatibility)
     const perStudentMap = new Map();
     for (const sh of shiftsBreakdown) {
       const share = sh.student_count > 0 ? Math.round(sh.amount / sh.student_count) : sh.amount;
@@ -1538,7 +1537,7 @@ export function computeTeacherPayroll(db, monthYm, forcedDept = null) {
         ? Number(t.rate_amount || 0)
         : shiftsBreakdown.reduce((sum, sh) => sum + Number(sh.amount || 0), 0);
 
-    const tAdj = adjustments.filter((a) => a.teacher_id === t.id);
+    const tAdj = adjustments.filter((a) => Number(a.teacher_id) === Number(t.id));
     const bonusTotal = tAdj.filter((a) => a.adj_type === 'bonus').reduce((s, a) => s + Number(a.amount || 0), 0);
     const deductionTotal = tAdj.filter((a) => a.adj_type === 'deduction').reduce((s, a) => s + Number(a.amount || 0), 0);
     const netPay = Math.max(0, basePay + bonusTotal - deductionTotal);

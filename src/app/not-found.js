@@ -2,8 +2,23 @@ import Link from 'next/link';
 import { PublicShell } from '../components/public/PublicShell';
 import { getCenterInfo } from '../lib/public-content.mjs';
 
-export default function NotFoundPage() {
-  const centerInfo = getCenterInfo();
+export default async function NotFoundPage() {
+  let centerInfo;
+  try {
+    centerInfo = await getCenterInfo();
+  } catch {
+    centerInfo = {
+      name: 'HAPPY DAYS',
+      subtitle: 'Trung tâm Âm nhạc Happy Days',
+      address: 'Trung tâm Âm nhạc Happy Days',
+      phone: '0909 759 026',
+      phoneHref: 'tel:0909759026',
+      email: 'tuvan@happydays.edu.vn',
+      hours: 'Thứ 2 – Chủ nhật: 08:00 – 20:30',
+      socials: [],
+      mapLink: 'https://maps.app.goo.gl/bKg1qzET7rmH3PBX6',
+    };
+  }
 
   return (
     <PublicShell division="am_nhac" centerInfo={centerInfo}>

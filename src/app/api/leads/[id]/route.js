@@ -4,8 +4,8 @@ export async function PUT(req, { params }) {
   const auth = await requireApiUser(req, 'canManageStudents');
   if (auth.error) return auth.error;
   const { id } = await params;
-  const db = getDb();
-  const existing = db.prepare('SELECT * FROM leads WHERE id = ?').get(Number(id));
+  const db = await getDb();
+  const existing = await db.get('SELECT * FROM leads WHERE id = ?', Number(id));
   if (!existing) return Response.json({ error: 'Không tìm thấy thông tin đăng ký' }, { status: 404 });
 
   const forcedDept = getEffectiveDept(auth.user);
@@ -14,20 +14,18 @@ export async function PUT(req, { params }) {
   }
 
   const body = await req.json();
-  db.prepare('UPDATE leads SET status = ?, assigned_note = ? WHERE id = ?').run(
-    body.status || existing.status,
+  await db.run('UPDATE leads SET status = ?, assigned_note = ? WHERE id = ?', body.status || existing.status,
     body.assigned_note ?? existing.assigned_note,
-    existing.id
-  );
-  return Response.json({ lead: db.prepare('SELECT * FROM leads WHERE id = ?').get(existing.id) });
+    existing.id);
+  return Response.json({ lead: (await db.get('SELECT * FROM leads WHERE id = ?', existing.id)) });
 }
 
 export async function DELETE(req, { params }) {
   const auth = await requireApiUser(req, 'canManageStudents');
   if (auth.error) return auth.error;
   const { id } = await params;
-  const db = getDb();
-  const existing = db.prepare('SELECT * FROM leads WHERE id = ?').get(Number(id));
+  const db = await getDb();
+  const existing = await db.get('SELECT * FROM leads WHERE id = ?', Number(id));
   if (!existing) return Response.json({ error: 'Không tìm thấy thông tin đăng ký' }, { status: 404 });
 
   const forcedDept = getEffectiveDept(auth.user);
@@ -35,6 +33,6 @@ export async function DELETE(req, { params }) {
     return Response.json({ error: 'Bạn chỉ được xóa khách đăng ký thuộc phân hệ của mình' }, { status: 403 });
   }
 
-  db.prepare('DELETE FROM leads WHERE id = ?').run(existing.id);
+  await db.run('DELETE FROM leads WHERE id = ?', existing.id);
   return Response.json({ ok: true });
 }

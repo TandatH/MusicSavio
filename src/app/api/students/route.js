@@ -15,11 +15,11 @@ import {
 export async function GET(req) {
   const auth = await requireApiUser(req);
   if (auth.error) return auth.error;
-  const db = getDb();
+  const db = await getDb();
   const { searchParams } = new URL(req.url);
   const forcedDept = getEffectiveDept(auth.user);
 
-  const enriched = getEnrichedStudentsForUser(db, auth.user, {
+  const enriched = await getEnrichedStudentsForUser(db, auth.user, {
     q: searchParams.get('q') || '',
     department: searchParams.get('department') || '',
     branch_id: searchParams.get('branch_id') || '',
@@ -46,7 +46,7 @@ export async function GET(req) {
 export async function POST(req) {
   const auth = await requireApiUser(req, 'canManageStudents');
   if (auth.error) return auth.error;
-  const db = getDb();
+  const db = await getDb();
   const body = await req.json();
   const fullName = String(body.full_name || '').trim();
   if (!fullName) return Response.json({ error: 'Vui lòng nhập họ và tên học viên' }, { status: 400 });
@@ -54,8 +54,8 @@ export async function POST(req) {
   const forcedDept = getEffectiveDept(auth.user);
   const dept = forcedDept || body.department || 'Âm nhạc';
   const shortName = String(body.short_name || '').trim() || fullName.split(/\s+/).pop();
-  const code = String(body.code || '').trim() || nextCode(db, 'students', 'code', 'HV');
-  if (db.prepare('SELECT id FROM students WHERE code = ?').get(code)) {
+  const code = String(body.code || '').trim() || (await nextCode(db, 'students', 'code', 'HV'));
+  if (await db.get('SELECT id FROM students WHERE code = ?', code)) {
     return Response.json({ error: `Mã học viên "${code}" đã tồn tại. Vui lòng để trống để hệ thống tự cấp mã mới.` }, { status: 409 });
   }
   const dob = body.dob || '';
@@ -63,11 +63,10 @@ export async function POST(req) {
   const branchId = body.branch_id ? Number(body.branch_id) : 1;
   const portalToken = generatePortalToken('ph');
 
-  // Optional initial enrollment (all Excel template fields in one form)
   const enr = body.initial_enrollment && typeof body.initial_enrollment === 'object' ? body.initial_enrollment : null;
   let enrPlan = null;
   if (enr) {
-    const course = enr.course_id ? db.prepare('SELECT * FROM courses WHERE id = ?').get(Number(enr.course_id)) : null;
+    const course = enr.course_id ? await db.get('SELECT * FROM courses WHERE id = ?', Number(enr.course_id)) : null;
     const totalSessions = Math.max(1, Number(enr.total_sessions) || (course ? course.sessions_count : 12));
     let feePerSession = Number(enr.fee_per_session) || 0;
     let tuitionFee = Number(enr.tuition_fee) || 0;
@@ -95,7 +94,7 @@ export async function POST(req) {
     const curriculumName = String(enr.curriculum_name || '').trim();
     const curriculumChangedDate = enr.curriculum_changed_date || startDate;
 
-    const conflicts = checkCandidateConflicts({
+    const conflicts = await checkCandidateConflicts({
       teacher_id: teacherId,
       room,
       study_days: studyDays,
@@ -114,10 +113,9 @@ export async function POST(req) {
       );
     }
 
-    const holidays = db
-      .prepare('SELECT holiday_date FROM holidays WHERE branch_id IS NULL OR branch_id = ?')
-      .all(branchId)
-      .map((h) => h.holiday_date);
+    const holidays = (await db.all('SELECT holiday_date FROM holidays WHERE branch_id IS NULL OR branch_id = ?', branchId)).map(
+      (h) => h.holiday_date
+    );
     const { expectedEndDate } = calculateCourseSchedule({
       startDate,
       studyDays,
@@ -150,74 +148,65 @@ export async function POST(req) {
     };
   }
 
-  let studentId = null;
-  let enrollmentId = null;
+  const { studentId, enrollmentId } = await db.transaction(async (tx) => {
+    const info = await tx.run(
+      `INSERT INTO students (code, short_name, full_name, dob, birth_year, gender, religion, parent_name, parent_phone, department, branch_id, portal_token, notes, competitions_certificates, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      code,
+      shortName,
+      fullName,
+      dob,
+      birthYear,
+      body.gender || 'Nữ',
+      body.religion || '',
+      body.parent_name || '',
+      body.parent_phone || '',
+      dept,
+      branchId,
+      portalToken,
+      body.notes || '',
+      String(body.competitions_certificates || '').trim(),
+      body.status || 'Đang học'
+    );
 
-  db.exec('BEGIN');
-  try {
-    const info = db
-      .prepare(
-        `INSERT INTO students (code, short_name, full_name, dob, birth_year, gender, religion, parent_name, parent_phone, department, branch_id, portal_token, notes, competitions_certificates, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        code,
-        shortName,
-        fullName,
-        dob,
-        birthYear,
-        body.gender || 'Nữ',
-        body.religion || '',
-        body.parent_name || '',
-        body.parent_phone || '',
-        dept,
-        branchId,
-        portalToken,
-        body.notes || '',
-        String(body.competitions_certificates || '').trim(),
-        body.status || 'Đang học'
-      );
-
-    studentId = Number(info.lastInsertRowid);
+    const newStudentId = Number(info.lastInsertRowid);
+    let newEnrollmentId = null;
 
     if (enrPlan) {
-      const enrInfo = db
-        .prepare(
-          `INSERT INTO enrollments (
-            student_id, course_id, teacher_id, branch_id, department, subject, class_format, level,
-            curriculum_name, course_name, is_custom_sessions, total_sessions, remaining_sessions,
-            fee_per_session, tuition_fee, discount_amount, final_fee, study_days, study_time, room,
-            start_date, expected_end_date
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          studentId,
-          enrPlan.courseId,
-          enrPlan.teacherId,
-          branchId,
-          enrPlan.department,
-          enrPlan.subject,
-          enrPlan.classFormat,
-          enrPlan.level,
-          enrPlan.curriculumName,
-          enrPlan.courseName,
-          enrPlan.totalSessions,
-          enrPlan.totalSessions,
-          enrPlan.feePerSession,
-          enrPlan.tuitionFee,
-          enrPlan.discount,
-          enrPlan.finalFee,
-          enrPlan.studyDays,
-          enrPlan.studyTime,
-          enrPlan.room,
-          enrPlan.startDate,
-          enrPlan.expectedEndDate
-        );
-      enrollmentId = Number(enrInfo.lastInsertRowid);
+      const enrInfo = await tx.run(
+        `INSERT INTO enrollments (
+          student_id, course_id, teacher_id, branch_id, department, subject, class_format, level,
+          curriculum_name, course_name, is_custom_sessions, total_sessions, remaining_sessions,
+          fee_per_session, tuition_fee, discount_amount, final_fee, study_days, study_time, room,
+          start_date, expected_end_date
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        newStudentId,
+        enrPlan.courseId,
+        enrPlan.teacherId,
+        branchId,
+        enrPlan.department,
+        enrPlan.subject,
+        enrPlan.classFormat,
+        enrPlan.level,
+        enrPlan.curriculumName,
+        enrPlan.courseName,
+        enrPlan.totalSessions,
+        enrPlan.totalSessions,
+        enrPlan.feePerSession,
+        enrPlan.tuitionFee,
+        enrPlan.discount,
+        enrPlan.finalFee,
+        enrPlan.studyDays,
+        enrPlan.studyTime,
+        enrPlan.room,
+        enrPlan.startDate,
+        enrPlan.expectedEndDate
+      );
+      newEnrollmentId = Number(enrInfo.lastInsertRowid);
 
-      logStudentHistory(db, {
-        studentId,
-        enrollmentId,
+      await logStudentHistory(tx, {
+        studentId: newStudentId,
+        enrollmentId: newEnrollmentId,
         changeType: 'Đăng ký khóa',
         title: `Đăng ký khóa ${enrPlan.courseName}`,
         detail: `Từ ${enrPlan.startDate} đến ${enrPlan.expectedEndDate} • Lịch ${enrPlan.studyDays} (${enrPlan.studyTime}) • ${enrPlan.totalSessions} buổi`,
@@ -225,20 +214,25 @@ export async function POST(req) {
       });
 
       if (enrPlan.curriculumName) {
-        db.prepare(
-          'INSERT INTO curriculum_history (student_id, enrollment_id, curriculum_name, level, changed_date, note) VALUES (?, ?, ?, ?, ?, ?)'
-        ).run(studentId, enrollmentId, enrPlan.curriculumName, enrPlan.level, enrPlan.curriculumChangedDate, 'Đăng ký học viên mới');
+        await tx.run(
+          'INSERT INTO curriculum_history (student_id, enrollment_id, curriculum_name, level, changed_date, note) VALUES (?, ?, ?, ?, ?, ?)',
+          newStudentId,
+          newEnrollmentId,
+          enrPlan.curriculumName,
+          enrPlan.level,
+          enrPlan.curriculumChangedDate,
+          'Đăng ký học viên mới'
+        );
       }
 
       if (enrPlan.createInvoice && enrPlan.finalFee > 0) {
-        const invNo = nextCode(db, 'invoices', 'invoice_no', `HP-${currentYear()}-`);
-        db.prepare(
+        const invNo = await nextCode(tx, 'invoices', 'invoice_no', `HP-${currentYear()}-`);
+        await tx.run(
           `INSERT INTO invoices (invoice_no, student_id, enrollment_id, title, items_json, total_amount, paid_amount, due_date, course_start_date, course_end_date, status, note)
-           VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'Chưa thu', ?)`
-        ).run(
+           VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'Chưa thu', ?)`,
           invNo,
-          studentId,
-          enrollmentId,
+          newStudentId,
+          newEnrollmentId,
           `Học phí ${enrPlan.courseName}`,
           JSON.stringify([{ name: enrPlan.courseName, qty: 1, price: enrPlan.finalFee }]),
           enrPlan.finalFee,
@@ -249,11 +243,8 @@ export async function POST(req) {
         );
       }
     }
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+    return { studentId: newStudentId, enrollmentId: newEnrollmentId };
+  });
 
   return Response.json(
     {

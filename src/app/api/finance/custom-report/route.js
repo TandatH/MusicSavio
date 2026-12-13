@@ -7,7 +7,7 @@ export async function GET(req) {
     return Response.json({ error: 'Bạn không có quyền xem báo cáo tùy chọn' }, { status: 403 });
   }
 
-  const db = getDb();
+  const db = await getDb();
   const { searchParams } = new URL(req.url);
   const from = searchParams.get('from') || `${todayISO().slice(0, 7)}-01`;
   const to = searchParams.get('to') || todayISO();
@@ -34,7 +34,7 @@ export async function GET(req) {
       p.push(dept);
     }
     sql += ' ORDER BY s.code ASC';
-    result.students = db.prepare(sql).all(...p);
+    result.students = await db.all(sql, ...p);
   }
 
   if (sections.has('attendance')) {
@@ -53,7 +53,7 @@ export async function GET(req) {
       p.push(dept);
     }
     sql += ' ORDER BY a.session_date DESC';
-    result.attendance = db.prepare(sql).all(...p);
+    result.attendance = await db.all(sql, ...p);
   }
 
   if (sections.has('invoices')) {
@@ -74,23 +74,23 @@ export async function GET(req) {
       p.push(dept);
     }
     sql += ' ORDER BY i.id DESC';
-    result.invoices = db.prepare(sql).all(...p);
+    result.invoices = await db.all(sql, ...p);
   }
 
   if (sections.has('payroll')) {
-    result.payroll = computeTeacherPayroll(db, to.slice(0, 7), dept || null);
+    result.payroll = await computeTeacherPayroll(db, to.slice(0, 7), dept || null);
   }
 
   if (sections.has('curriculums')) {
     result.curriculums = dept
-      ? db.prepare('SELECT * FROM curriculums WHERE department = ? ORDER BY name').all(dept)
-      : db.prepare('SELECT * FROM curriculums ORDER BY department, name').all();
+      ? (await db.all('SELECT * FROM curriculums WHERE department = ? ORDER BY name', dept))
+      : (await db.all('SELECT * FROM curriculums ORDER BY department, name'));
   }
 
   if (sections.has('leads')) {
     result.leads = dept
-      ? db.prepare('SELECT * FROM leads WHERE department = ? ORDER BY id DESC').all(dept)
-      : db.prepare('SELECT * FROM leads ORDER BY id DESC').all();
+      ? (await db.all('SELECT * FROM leads WHERE department = ? ORDER BY id DESC', dept))
+      : (await db.all('SELECT * FROM leads ORDER BY id DESC'));
   }
 
   return Response.json(result);

@@ -13,7 +13,7 @@ export const dynamic = 'force-dynamic';
 
 export async function generateMetadata({ params }) {
   const { slug } = await params;
-  const course = getPublicCourseBySlug('am_nhac', slug);
+  const course = await getPublicCourseBySlug('am_nhac', slug);
   if (!course) return { title: 'Không tìm thấy khóa học — Happy Days' };
   return {
     title: `${course.name} — Âm nhạc Happy Days`,
@@ -31,11 +31,11 @@ export async function generateMetadata({ params }) {
 
 export default async function MusicCourseDetailPage({ params }) {
   const { slug } = await params;
-  const course = getPublicCourseBySlug('am_nhac', slug);
+  const course = await getPublicCourseBySlug('am_nhac', slug);
   if (!course) notFound();
 
-  const centerInfo = getCenterInfo();
-  const teachers = getPublicTeachers('am_nhac');
+  const centerInfo = await getCenterInfo();
+  const teachers = await getPublicTeachers('am_nhac');
   const jsonLd = buildCourseJsonLd(course, centerInfo);
 
   return (

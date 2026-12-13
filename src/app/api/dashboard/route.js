@@ -5,5 +5,5 @@ export async function GET(req) {
   if (auth.error) return auth.error;
   const { searchParams } = new URL(req.url);
   const dept = searchParams.get('department') || '';
-  return Response.json(getDashboardData(auth.user, dept));
+  return Response.json(await getDashboardData(auth.user, dept));
 }

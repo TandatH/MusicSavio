@@ -1,7 +1,8 @@
 # Happy Days — Website Tuyển sinh & Quản lý Trung tâm Âm nhạc
 
-Ứng dụng **Next.js 16 (App Router)** tích hợp 2 trong 1 cho **Trung tâm Âm nhạc Happy Days** (Piano, Guitar, Violin, Trống, Thanh nhạc):
+Ứng dụng **Next.js 16 (App Router)** tích hợp 2 trong 1 cho **Trung tâm Âm nhạc Happy Days** (Piano, Guitar, Violin, Trống, Thanh nhạc), hỗ trợ song song **Supabase PostgreSQL** (Cloudflare Workers) và **SQLite cục bộ** (phát triển / kiểm thử offline).
 
+## Tính năng chính
 1. **Website Công khai Giới thiệu & Tuyển sinh (`/`)**:
    - Trang chủ `/`, chương trình `/am-nhac`, khóa học, giáo viên, lịch khai giảng, tin tức/sự kiện, liên hệ, chính sách bảo mật và form `/dang-ky-hoc-thu`.
    - SEO (`sitemap.xml`, `robots.txt`, canonical, Open Graph, JSON-LD).
@@ -11,25 +12,36 @@
    - Chấm công QR + GPS cho giáo viên & tính lương theo ca (1-1 / 2HV / Nhóm).
    - Học phí, VietQR, kho giáo trình, thu-chi-lợi nhuận và phân quyền động khóa/mở từng tính năng bởi Admin.
 
+## Deploy tự động trên Cloudflare Workers qua GitHub + Supabase
+1. Trên **Cloudflare Dashboard → Workers & Pages → Create → Workers → Import a repository**, chọn repo GitHub này (`main`).
+2. Cấu hình Build & Deploy:
+   - **Build command:** `npm run build:vinext`
+   - **Deploy command:** `npx wrangler deploy`
+3. Thêm 2 biến bí mật (**Variables and Secrets → Secret**):
+   - `DATABASE_URL`: chuỗi kết nối PostgreSQL **Transaction Pooler (port 6543)** từ Supabase Dashboard (`happydays-center` → nút **Connect**).
+   - `SESSION_SECRET`: chuỗi ngẫu nhiên dài ≥ 32 ký tự để ký phiên đăng nhập.
+
 ## Chạy cục bộ (Local)
 
 ```bash
 # Cài dependencies
 npm install
 
-# Chạy chế độ phát triển (cổng 3000)
+# Chạy chế độ phát triển Next.js (cổng 3000)
 npm run dev
 
-# Chạy bộ test tự động
+# Chạy toàn bộ bộ test tự động
 npm test
 
-# Build & chạy Production
+# Build Cloudflare Workers (vinext)
+npm run build:vinext
+
+# Build & chạy Next.js Production
 npm run build
 npm start
 ```
 
-## Tài liệu, Supabase & Biến môi trường
-- Biến môi trường mẫu: [`.env.example`](.env.example) *(sao chép thành `.env.local`, không đẩy file `.env.local` lên GitHub)*.
+## Tài liệu & Migration
+- Biến môi trường mẫu: [`.env.example`](.env.example) *(không commit `.env.local`)*.
 - Migration PostgreSQL cho Supabase (`happydays-center`): [`supabase/migrations/20261213000001_initial_schema.sql`](supabase/migrations/20261213000001_initial_schema.sql).
-- Quyết định kỹ thuật: [`docs/decisions.md`](docs/decisions.md).
-- Danh sách nội dung & hình ảnh thay thế: [`docs/content-todo.md`](docs/content-todo.md).
+- Cấu hình Cloudflare Workers: [`wrangler.jsonc`](wrangler.jsonc) & [`vite.config.ts`](vite.config.ts).

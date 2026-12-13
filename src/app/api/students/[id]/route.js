@@ -4,15 +4,15 @@ export async function PUT(req, { params }) {
   const auth = await requireApiUser(req, 'canManageStudents');
   if (auth.error) return auth.error;
   const { id } = await params;
-  const db = getDb();
+  const db = await getDb();
   const body = await req.json();
-  const existing = db.prepare('SELECT * FROM students WHERE id = ?').get(Number(id));
+  const existing = await db.get('SELECT * FROM students WHERE id = ?', Number(id));
   if (!existing) return Response.json({ error: 'Không tìm thấy học viên' }, { status: 404 });
 
   if (body.regenerate_token) {
     const newToken = generatePortalToken('ph');
-    db.prepare('UPDATE students SET portal_token = ? WHERE id = ?').run(newToken, existing.id);
-    logStudentHistory(db, {
+    await db.run('UPDATE students SET portal_token = ? WHERE id = ?', newToken, existing.id);
+    await logStudentHistory(db, {
       studentId: existing.id,
       changeType: 'Hồ sơ',
       title: 'Cấp lại link Cổng Phụ huynh mới',
@@ -34,13 +34,10 @@ export async function PUT(req, { params }) {
       ? String(body.competitions_certificates || '').trim()
       : existing.competitions_certificates || '';
 
-  db.prepare(
-    `UPDATE students
+  await db.run(`UPDATE students
      SET short_name = ?, full_name = ?, dob = ?, birth_year = ?, gender = ?, religion = ?,
          parent_name = ?, parent_phone = ?, branch_id = ?, notes = ?, competitions_certificates = ?, status = ?
-     WHERE id = ?`
-  ).run(
-    body.short_name ?? existing.short_name,
+     WHERE id = ?`, body.short_name ?? existing.short_name,
     nextName,
     dob,
     birthYear,
@@ -52,8 +49,7 @@ export async function PUT(req, { params }) {
     nextNotes,
     nextCompCert,
     nextStatus,
-    Number(id)
-  );
+    Number(id));
 
   const diffs = [];
   if (nextName !== existing.full_name) diffs.push(`Họ tên: ${existing.full_name} → ${nextName}`);
@@ -66,7 +62,7 @@ export async function PUT(req, { params }) {
   }
 
   if (diffs.length > 0) {
-    logStudentHistory(db, {
+    await logStudentHistory(db, {
       studentId: existing.id,
       changeType: 'Hồ sơ',
       title: 'Cập nhật thông tin học viên',
@@ -82,7 +78,7 @@ export async function DELETE(req, { params }) {
   const auth = await requireApiUser(req, 'canManageStudents');
   if (auth.error) return auth.error;
   const { id } = await params;
-  const db = getDb();
-  db.prepare('DELETE FROM students WHERE id = ?').run(Number(id));
+  const db = await getDb();
+  await db.run('DELETE FROM students WHERE id = ?', Number(id));
   return Response.json({ ok: true });
 }

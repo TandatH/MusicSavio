@@ -18,8 +18,8 @@ export const metadata = {
 export default async function NewsListPage({ searchParams }) {
   const sp = (await searchParams) || {};
   const page = Number(sp.page) || 1;
-  const centerInfo = getCenterInfo();
-  const { posts, total, totalPages } = getPublicPosts({ page, limit: 6 });
+  const centerInfo = await getCenterInfo();
+  const { posts, total, totalPages } = await getPublicPosts({ page, limit: 6 });
 
   return (
     <PublicShell division="am_nhac" centerInfo={centerInfo}>

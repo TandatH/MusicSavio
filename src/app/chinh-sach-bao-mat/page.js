@@ -10,8 +10,8 @@ export const metadata = {
   alternates: { canonical: `${SITE_URL}/chinh-sach-bao-mat` },
 };
 
-export default function PrivacyPolicyPage() {
-  const centerInfo = getCenterInfo();
+export default async function PrivacyPolicyPage() {
+  const centerInfo = await getCenterInfo();
 
   return (
     <PublicShell division="chung" centerInfo={centerInfo}>

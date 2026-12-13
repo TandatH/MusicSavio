@@ -26,10 +26,10 @@ function safeJsonParse(raw, fallback = []) {
   }
 }
 
-export function getCenterInfo() {
-  const db = getDb();
-  const settings = getSettingsMap(db);
-  const branch = db.prepare('SELECT * FROM branches ORDER BY id ASC LIMIT 1').get();
+export async function getCenterInfo() {
+  const db = await getDb();
+  const settings = await getSettingsMap(db);
+  const branch = await db.get('SELECT * FROM branches ORDER BY id ASC LIMIT 1');
   const phone = branch?.phone || '0909 759 026';
   return {
     name: settings.center_name || 'HAPPY DAYS',
@@ -37,7 +37,7 @@ export function getCenterInfo() {
     address: branch?.address || 'Trung tâm Âm nhạc Happy Days',
     phone,
     phoneHref: `tel:${phone.replace(/[^0-9+]/g, '')}`,
-    email: settings.center_email || 'tuvan@happyday.edu.vn',
+    email: settings.center_email || 'tuvan@happydays.edu.vn',
     hours: settings.center_hours || 'Thứ 2 – Chủ nhật: 08:00 – 20:30',
     latitude: branch?.latitude || 10.862901808628042,
     longitude: branch?.longitude || 106.74813748423793,
@@ -68,9 +68,9 @@ function hydrateCourse(row) {
   };
 }
 
-export function getPublicCourses(divisionId = null, { featuredOnly = false } = {}) {
-  const db = getDb();
-  const rows = db.prepare('SELECT * FROM courses ORDER BY featured DESC, id ASC').all();
+export async function getPublicCourses(divisionId = null, { featuredOnly = false } = {}) {
+  const db = await getDb();
+  const rows = await db.all('SELECT * FROM courses ORDER BY featured DESC, id ASC');
   const hydrated = rows.map(hydrateCourse);
   const filtered = filterPublicCourses(hydrated, divisionId);
   if (featuredOnly) {
@@ -80,14 +80,14 @@ export function getPublicCourses(divisionId = null, { featuredOnly = false } = {
   return filtered;
 }
 
-export function getPublicCourseBySlug(divisionId, slug) {
-  const courses = getPublicCourses(divisionId);
+export async function getPublicCourseBySlug(divisionId, slug) {
+  const courses = await getPublicCourses(divisionId);
   return courses.find((c) => c.slug === slug) || null;
 }
 
-export function getPublicTeachers(divisionId = 'am_nhac') {
-  const db = getDb();
-  const rows = db.prepare('SELECT * FROM teachers ORDER BY id ASC').all();
+export async function getPublicTeachers(divisionId = 'am_nhac') {
+  const db = await getDb();
+  const rows = await db.all('SELECT * FROM teachers ORDER BY id ASC');
   const hydrated = rows.map((t) => ({
     ...t,
     divisionIds: ['am_nhac'],
@@ -98,16 +98,14 @@ export function getPublicTeachers(divisionId = 'am_nhac') {
   return filterPublicTeachers(hydrated, divisionId);
 }
 
-export function getUpcomingIntakes(divisionId = 'am_nhac') {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT i.*, c.name as course_name, c.slug as course_slug, c.department as course_department
-       FROM intakes i
-       LEFT JOIN courses c ON c.id = i.course_id
-       ORDER BY i.start_date ASC, i.id ASC`
-    )
-    .all();
+export async function getUpcomingIntakes(divisionId = 'am_nhac') {
+  const db = await getDb();
+  const rows = await db.all(
+    `SELECT i.*, c.name as course_name, c.slug as course_slug, c.department as course_department
+     FROM intakes i
+     LEFT JOIN courses c ON c.id = i.course_id
+     ORDER BY i.start_date ASC, i.id ASC`
+  );
 
   const hydrated = rows.map((r) => ({
     ...r,
@@ -119,16 +117,13 @@ export function getUpcomingIntakes(divisionId = 'am_nhac') {
   return filterActiveIntakes(hydrated, divisionId, todayISO());
 }
 
-export function getPublicPosts({ divisionId = null, page = 1, limit = 6 } = {}) {
-  const db = getDb();
-  const allRows = db
-    .prepare('SELECT * FROM posts WHERE published = 1 ORDER BY published_at DESC, id DESC')
-    .all()
-    .map((p) => ({
-      ...p,
-      divisionId: deptToDivision(p.department),
-      publishedAt: p.published_at,
-    }));
+export async function getPublicPosts({ divisionId = null, page = 1, limit = 6 } = {}) {
+  const db = await getDb();
+  const allRows = (await db.all('SELECT * FROM posts WHERE published = 1 ORDER BY published_at DESC, id DESC')).map((p) => ({
+    ...p,
+    divisionId: deptToDivision(p.department),
+    publishedAt: p.published_at,
+  }));
 
   const filtered =
     divisionId && divisionId !== 'all'
@@ -147,9 +142,9 @@ export function getPublicPosts({ divisionId = null, page = 1, limit = 6 } = {}) 
   };
 }
 
-export function getPublicPostBySlug(slug) {
-  const db = getDb();
-  const row = db.prepare('SELECT * FROM posts WHERE slug = ? AND published = 1').get(slug);
+export async function getPublicPostBySlug(slug) {
+  const db = await getDb();
+  const row = await db.get('SELECT * FROM posts WHERE slug = ? AND published = 1', slug);
   if (!row) return null;
   return {
     ...row,

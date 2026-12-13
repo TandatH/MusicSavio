@@ -10,9 +10,9 @@ export const metadata = {
   alternates: { canonical: `${SITE_URL}/giao-vien` },
 };
 
-export default function TeachersDirectoryPage() {
-  const centerInfo = getCenterInfo();
-  const teachers = getPublicTeachers('am_nhac');
+export default async function TeachersDirectoryPage() {
+  const centerInfo = await getCenterInfo();
+  const teachers = await getPublicTeachers('am_nhac');
 
   return (
     <PublicShell division="am_nhac" centerInfo={centerInfo}>

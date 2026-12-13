@@ -4,16 +4,13 @@ export async function PUT(req, { params }) {
   const auth = await requireApiUser(req, 'canManageTeachers');
   if (auth.error) return auth.error;
   const { id } = await params;
-  const db = getDb();
+  const db = await getDb();
   const body = await req.json();
-  const ex = db.prepare('SELECT * FROM teachers WHERE id = ?').get(Number(id));
+  const ex = await db.get('SELECT * FROM teachers WHERE id = ?', Number(id));
   if (!ex) return Response.json({ error: 'Không tìm thấy giáo viên' }, { status: 404 });
 
-  db.prepare(
-    `UPDATE teachers SET full_name=?, short_name=?, department=?, subjects=?, phone=?, email=?,
-     work_days=?, periods_note=?, pay_type=?, rate_amount=?, rate_2hv=?, rate_group=?, work_history=?, branch_id=?, active=? WHERE id=?`
-  ).run(
-    body.full_name ?? ex.full_name,
+  await db.run(`UPDATE teachers SET full_name=?, short_name=?, department=?, subjects=?, phone=?, email=?,
+     work_days=?, periods_note=?, pay_type=?, rate_amount=?, rate_2hv=?, rate_group=?, work_history=?, branch_id=?, active=? WHERE id=?`, body.full_name ?? ex.full_name,
     body.short_name ?? ex.short_name,
     body.department ?? ex.department,
     body.subjects ?? ex.subjects,
@@ -28,8 +25,7 @@ export async function PUT(req, { params }) {
     body.work_history ?? ex.work_history,
     body.branch_id ? Number(body.branch_id) : ex.branch_id,
     body.active !== undefined ? (body.active ? 1 : 0) : ex.active,
-    Number(id)
-  );
+    Number(id));
   return Response.json({ ok: true });
 }
 
@@ -37,7 +33,7 @@ export async function DELETE(req, { params }) {
   const auth = await requireApiUser(req, 'canManageTeachers');
   if (auth.error) return auth.error;
   const { id } = await params;
-  const db = getDb();
-  db.prepare('DELETE FROM teachers WHERE id = ?').run(Number(id));
+  const db = await getDb();
+  await db.run('DELETE FROM teachers WHERE id = ?', Number(id));
   return Response.json({ ok: true });
 }

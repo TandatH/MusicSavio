@@ -3,7 +3,7 @@ import { buildStyledExcelBuffer, requireApiUser } from '../../../../lib/center-s
 export async function GET(req) {
   const auth = await requireApiUser(req);
   if (auth.error) return auth.error;
-  const buf = buildStyledExcelBuffer('template');
+  const buf = await buildStyledExcelBuffer('template');
   return new Response(buf, {
     status: 200,
     headers: {

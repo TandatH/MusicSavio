@@ -9,8 +9,8 @@ export const metadata = {
   alternates: { canonical: `${SITE_URL}/am-nhac/khoa-hoc` },
 };
 
-export default function MusicCoursesPage() {
-  const centerInfo = getCenterInfo();
-  const courses = getPublicCourses('am_nhac');
+export default async function MusicCoursesPage() {
+  const centerInfo = await getCenterInfo();
+  const courses = await getPublicCourses('am_nhac');
   return <DivisionCoursesCatalogView division={DIVISIONS.am_nhac} centerInfo={centerInfo} courses={courses} />;
 }

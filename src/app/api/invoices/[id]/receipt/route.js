@@ -5,10 +5,8 @@ export async function GET(req, { params }) {
   if (auth.error) return auth.error;
   const { id } = await params;
   const invoiceId = Number(id);
-  const db = getDb();
-  const invoice = db
-    .prepare(
-      `SELECT i.*, s.full_name as student_name, s.code as student_code, s.parent_name, s.parent_phone,
+  const db = await getDb();
+  const invoice = await db.get(`SELECT i.*, s.full_name as student_name, s.code as student_code, s.parent_name, s.parent_phone,
               s.portal_token, b.name as branch_name, b.address as branch_address, b.phone as branch_phone,
               e.course_name, e.study_days, e.study_time,
               COALESCE(NULLIF(i.course_start_date, ''), e.start_date, '') as course_start_date,
@@ -17,13 +15,11 @@ export async function GET(req, { params }) {
        JOIN students s ON s.id = i.student_id
        LEFT JOIN branches b ON b.id = s.branch_id
        LEFT JOIN enrollments e ON e.id = i.enrollment_id
-       WHERE i.id = ?`
-    )
-    .get(invoiceId);
+       WHERE i.id = ?`, invoiceId);
   if (!invoice) return Response.json({ error: 'Không tìm thấy hóa đơn' }, { status: 404 });
 
-  const payments = db.prepare('SELECT * FROM payments WHERE invoice_id = ? ORDER BY id DESC').all(invoiceId);
-  const settings = getSettingsMap(db);
+  const payments = await db.all('SELECT * FROM payments WHERE invoice_id = ? ORDER BY id DESC', invoiceId);
+  const settings = await getSettingsMap(db);
   const balance = Math.max(0, invoice.total_amount - invoice.paid_amount);
 
   let vietqrSvg = '';

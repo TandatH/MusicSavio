@@ -9,6 +9,6 @@ export async function POST(req) {
     return Response.json({ error: 'Vui lòng chọn file Excel (.xlsx)' }, { status: 400 });
   }
   const buf = Buffer.from(await file.arrayBuffer());
-  const result = importStudentsFromExcelBuffer(buf, { allowTeachers: auth.user.role === 'admin' });
+  const result = await importStudentsFromExcelBuffer(buf, { allowTeachers: auth.user.role === 'admin' });
   return Response.json(result);
 }

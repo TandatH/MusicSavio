@@ -3,17 +3,20 @@ import { getDb, getSettingsMap, requireApiUser } from '../../../lib/center-servi
 export async function GET(req) {
   const auth = await requireApiUser(req);
   if (auth.error) return auth.error;
-  return Response.json({ settings: getSettingsMap() });
+  return Response.json({ settings: await getSettingsMap() });
 }
 
 export async function PUT(req) {
   const auth = await requireApiUser(req, 'canManageUsers');
   if (auth.error) return auth.error;
-  const db = getDb();
+  const db = await getDb();
   const body = await req.json();
-  const upsert = db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');
   for (const [k, v] of Object.entries(body)) {
-    upsert.run(k, String(v ?? ''));
+    await db.run(
+      'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value',
+      k,
+      String(v ?? '')
+    );
   }
-  return Response.json({ settings: getSettingsMap(db) });
+  return Response.json({ settings: await getSettingsMap(db) });
 }

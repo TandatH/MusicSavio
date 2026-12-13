@@ -3,7 +3,7 @@ import { getDb, getEffectiveDept, getTeacherScopeId, requireApiUser, teacherOwns
 export async function GET(req) {
   const auth = await requireApiUser(req);
   if (auth.error) return auth.error;
-  const db = getDb();
+  const db = await getDb();
   const { searchParams } = new URL(req.url);
   const forcedDept = getEffectiveDept(auth.user);
   const dept = forcedDept || searchParams.get('department') || '';
@@ -38,7 +38,7 @@ export async function GET(req) {
   }
   baseSql += ` ORDER BY CASE p.approval_status WHEN 'pending' THEN 0 WHEN 'rejected' THEN 1 ELSE 2 END, p.note_date DESC, p.id DESC`;
 
-  const allMatching = db.prepare(baseSql).all(...params).filter((n) => {
+  const allMatching = (await db.all(baseSql, ...params)).filter((n) => {
     if (!q) return true;
     return `${n.student_name} ${n.student_code} ${n.course_name || ''} ${n.comment} ${n.teacher_name || ''}`.toLowerCase().includes(q);
   });
@@ -79,7 +79,7 @@ export async function GET(req) {
     pParams.push(dept);
   }
   pendingSql += ' ORDER BY e.remaining_sessions ASC LIMIT 12';
-  const pendingEndReviews = db.prepare(pendingSql).all(...pParams);
+  const pendingEndReviews = await db.all(pendingSql, ...pParams);
 
   return Response.json({ notes, counts, pendingEndReviews, activeScope: forcedDept || 'all' });
 }
@@ -87,7 +87,7 @@ export async function GET(req) {
 export async function POST(req) {
   const auth = await requireApiUser(req, 'canTakeAttendance');
   if (auth.error) return auth.error;
-  const db = getDb();
+  const db = await getDb();
   const body = await req.json();
   const studentId = Number(body.student_id);
   const enrollmentId = body.enrollment_id ? Number(body.enrollment_id) : null;
@@ -97,8 +97,8 @@ export async function POST(req) {
   const teacherScopeId = getTeacherScopeId(auth.user);
   if (auth.user.role === 'teacher') {
     const ok = enrollmentId
-      ? teacherOwnsEnrollment(db, teacherScopeId, enrollmentId)
-      : teacherTeachesStudent(db, teacherScopeId, studentId);
+      ? (await teacherOwnsEnrollment(db, teacherScopeId, enrollmentId))
+      : (await teacherTeachesStudent(db, teacherScopeId, studentId));
     if (!ok) {
       return Response.json({ error: 'Giáo viên chỉ được viết nhận xét cho học viên mình phụ trách' }, { status: 403 });
     }
@@ -121,13 +121,8 @@ export async function POST(req) {
       ? Number(body.teacher_id)
       : auth.user.teacher_id || null;
 
-  const info = db
-    .prepare(
-      `INSERT INTO progress_notes (student_id, enrollment_id, teacher_id, note_date, note_type, skill_scores, comment, approval_status, reviewed_by, reviewed_at, review_note)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      studentId,
+  const info = await db.run(`INSERT INTO progress_notes (student_id, enrollment_id, teacher_id, note_date, note_type, skill_scores, comment, approval_status, reviewed_by, reviewed_at, review_note)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, studentId,
       enrollmentId,
       resolvedTeacherId,
       body.note_date || todayISO(),
@@ -137,7 +132,6 @@ export async function POST(req) {
       approvalStatus,
       reviewedBy,
       reviewedAt,
-      canApprove ? String(body.review_note || '').trim() : ''
-    );
+      canApprove ? String(body.review_note || '').trim() : '');
   return Response.json({ id: info.lastInsertRowid, approval_status: approvalStatus }, { status: 201 });
 }

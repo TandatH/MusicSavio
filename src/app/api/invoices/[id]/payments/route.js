@@ -5,8 +5,8 @@ export async function POST(req, { params }) {
   if (auth.error) return auth.error;
   const { id } = await params;
   const invoiceId = Number(id);
-  const db = getDb();
-  const inv = db.prepare('SELECT * FROM invoices WHERE id = ?').get(invoiceId);
+  const db = await getDb();
+  const inv = await db.get('SELECT * FROM invoices WHERE id = ?', invoiceId);
   if (!inv) return Response.json({ error: 'Không tìm thấy hóa đơn' }, { status: 404 });
 
   const remaining = Math.max(0, Number(inv.total_amount || 0) - Number(inv.paid_amount || 0));
@@ -24,15 +24,13 @@ export async function POST(req, { params }) {
     );
   }
 
-  const receiptNo = nextCode(db, 'payments', 'receipt_no', `BL-${currentYear()}-`);
+  const receiptNo = await nextCode(db, 'payments', 'receipt_no', `BL-${currentYear()}-`);
   const paidDate = body.paid_date || todayISO();
-  db.prepare(
-    'INSERT INTO payments (invoice_id, receipt_no, amount, method, paid_date, note, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)'
-  ).run(invoiceId, receiptNo, amount, body.method || 'Chuyển khoản', paidDate, body.note || '', auth.user.id);
+  await db.run('INSERT INTO payments (invoice_id, receipt_no, amount, method, paid_date, note, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)', invoiceId, receiptNo, amount, body.method || 'Chuyển khoản', paidDate, body.note || '', auth.user.id);
 
   const newPaid = inv.paid_amount + amount;
   const newStatus = newPaid >= inv.total_amount ? 'Đã thanh toán' : 'Thu một phần';
-  db.prepare('UPDATE invoices SET paid_amount = ?, status = ? WHERE id = ?').run(newPaid, newStatus, invoiceId);
+  await db.run('UPDATE invoices SET paid_amount = ?, status = ? WHERE id = ?', newPaid, newStatus, invoiceId);
 
   return Response.json({ receipt_no: receiptNo, paid_amount: newPaid, status: newStatus }, { status: 201 });
 }

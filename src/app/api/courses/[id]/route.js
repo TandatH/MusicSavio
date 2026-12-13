@@ -4,16 +4,13 @@ export async function PUT(req, { params }) {
   const auth = await requireApiUser(req, 'canManageCourses');
   if (auth.error) return auth.error;
   const { id } = await params;
-  const db = getDb();
+  const db = await getDb();
   const body = await req.json();
-  const existing = db.prepare('SELECT * FROM courses WHERE id = ?').get(Number(id));
+  const existing = await db.get('SELECT * FROM courses WHERE id = ?', Number(id));
   if (!existing) return Response.json({ error: 'Không tìm thấy khóa học' }, { status: 404 });
 
-  db.prepare(
-    `UPDATE courses SET name = ?, department = ?, subject = ?, class_format = ?, level = ?,
-     sessions_count = ?, price = ?, duration_minutes = ?, description = ? WHERE id = ?`
-  ).run(
-    body.name ?? existing.name,
+  await db.run(`UPDATE courses SET name = ?, department = ?, subject = ?, class_format = ?, level = ?,
+     sessions_count = ?, price = ?, duration_minutes = ?, description = ? WHERE id = ?`, body.name ?? existing.name,
     body.department ?? existing.department,
     body.subject ?? existing.subject,
     body.class_format ?? existing.class_format,
@@ -22,8 +19,7 @@ export async function PUT(req, { params }) {
     Number(body.price ?? existing.price),
     Number(body.duration_minutes ?? existing.duration_minutes),
     body.description ?? existing.description,
-    Number(id)
-  );
+    Number(id));
   return Response.json({ ok: true });
 }
 
@@ -31,7 +27,7 @@ export async function DELETE(req, { params }) {
   const auth = await requireApiUser(req, 'canManageCourses');
   if (auth.error) return auth.error;
   const { id } = await params;
-  const db = getDb();
-  db.prepare('DELETE FROM courses WHERE id = ?').run(Number(id));
+  const db = await getDb();
+  await db.run('DELETE FROM courses WHERE id = ?', Number(id));
   return Response.json({ ok: true });
 }

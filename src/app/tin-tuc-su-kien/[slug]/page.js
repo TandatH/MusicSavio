@@ -9,7 +9,7 @@ export const dynamic = 'force-dynamic';
 
 export async function generateMetadata({ params }) {
   const { slug } = await params;
-  const post = getPublicPostBySlug(slug);
+  const post = await getPublicPostBySlug(slug);
   if (!post) return { title: 'Không tìm thấy bài viết — Happy Days' };
   return {
     title: `${post.title} — Happy Days`,
@@ -20,10 +20,10 @@ export async function generateMetadata({ params }) {
 
 export default async function NewsDetailPage({ params }) {
   const { slug } = await params;
-  const post = getPublicPostBySlug(slug);
+  const post = await getPublicPostBySlug(slug);
   if (!post) notFound();
 
-  const centerInfo = getCenterInfo();
+  const centerInfo = await getCenterInfo();
   const badge = divisionBadgeInfo(post.divisionId);
   const paragraphs = String(post.body || '').split(/\n\n+/);
 

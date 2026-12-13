@@ -11,8 +11,8 @@ export const metadata = {
   alternates: { canonical: `${SITE_URL}/lien-he` },
 };
 
-export default function ContactPage() {
-  const centerInfo = getCenterInfo();
+export default async function ContactPage() {
+  const centerInfo = await getCenterInfo();
   const zalo = centerInfo.socials.find((s) => s.id === 'zalo');
   const fb = centerInfo.socials.find((s) => s.id === 'facebook');
   const mapEmbedSrc = `https://www.google.com/maps?q=${centerInfo.latitude},${centerInfo.longitude}&z=16&output=embed`;

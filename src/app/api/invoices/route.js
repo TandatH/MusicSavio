@@ -3,7 +3,7 @@ import { currentYear, getDb, getEffectiveDept, nextCode, requireApiUser, todayIS
 export async function GET(req) {
   const auth = await requireApiUser(req, 'canManageFinance');
   if (auth.error) return auth.error;
-  const db = getDb();
+  const db = await getDb();
   const { searchParams } = new URL(req.url);
   const status = searchParams.get('status') || '';
   const forcedDept = getEffectiveDept(auth.user);
@@ -30,23 +30,19 @@ export async function GET(req) {
     params.push(forcedDept);
   }
   sql += ' ORDER BY i.id DESC';
-  const invoices = db.prepare(sql).all(...params);
-  const payments = db
-    .prepare(
-      `SELECT p.*, i.invoice_no, s.full_name as student_name
+  const invoices = await db.all(sql, ...params);
+  const payments = await db.all(`SELECT p.*, i.invoice_no, s.full_name as student_name
        FROM payments p
        JOIN invoices i ON i.id = p.invoice_id
        JOIN students s ON s.id = i.student_id
-       ORDER BY p.id DESC LIMIT 50`
-    )
-    .all();
+       ORDER BY p.id DESC LIMIT 50`);
   return Response.json({ invoices, payments });
 }
 
 export async function POST(req) {
   const auth = await requireApiUser(req, 'canManageFinance');
   if (auth.error) return auth.error;
-  const db = getDb();
+  const db = await getDb();
   const body = await req.json();
   const studentId = Number(body.student_id);
   if (!studentId || !body.title) {
@@ -56,7 +52,7 @@ export async function POST(req) {
   let courseEnd = body.course_end_date || '';
   const enrollmentId = body.enrollment_id ? Number(body.enrollment_id) : null;
   if (enrollmentId && (!courseStart || !courseEnd)) {
-    const enr = db.prepare('SELECT start_date, expected_end_date FROM enrollments WHERE id = ?').get(enrollmentId);
+    const enr = await db.get('SELECT start_date, expected_end_date FROM enrollments WHERE id = ?', enrollmentId);
     if (enr) {
       courseStart = courseStart || enr.start_date || '';
       courseEnd = courseEnd || enr.expected_end_date || '';
@@ -65,14 +61,9 @@ export async function POST(req) {
 
   const items = Array.isArray(body.items) ? body.items : [{ name: body.title, qty: 1, price: Number(body.total_amount) || 0 }];
   const totalAmount = items.reduce((sum, it) => sum + Number(it.qty || 1) * Number(it.price || 0), 0);
-  const invNo = nextCode(db, 'invoices', 'invoice_no', `HP-${currentYear()}-`);
-  const info = db
-    .prepare(
-      `INSERT INTO invoices (invoice_no, student_id, enrollment_id, title, items_json, total_amount, paid_amount, due_date, course_start_date, course_end_date, status, note)
-       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'Chưa thu', ?)`
-    )
-    .run(
-      invNo,
+  const invNo = await nextCode(db, 'invoices', 'invoice_no', `HP-${currentYear()}-`);
+  const info = await db.run(`INSERT INTO invoices (invoice_no, student_id, enrollment_id, title, items_json, total_amount, paid_amount, due_date, course_start_date, course_end_date, status, note)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'Chưa thu', ?)`, invNo,
       studentId,
       enrollmentId,
       body.title,
@@ -81,7 +72,6 @@ export async function POST(req) {
       body.due_date || todayISO(),
       courseStart,
       courseEnd,
-      body.note || ''
-    );
+      body.note || '');
   return Response.json({ id: info.lastInsertRowid, invoice_no: invNo, total_amount: totalAmount }, { status: 201 });
 }

@@ -2,7 +2,7 @@ import { SITE_URL, getPublicCourses, getPublicPosts } from '../lib/public-conten
 
 export const dynamic = 'force-dynamic';
 
-export default function sitemap() {
+export default async function sitemap() {
   const staticPaths = [
     '/',
     '/gioi-thieu',
@@ -22,21 +22,25 @@ export default function sitemap() {
     priority: p === '/' ? 1.0 : 0.8,
   }));
 
-  for (const course of getPublicCourses('am_nhac')) {
-    entries.push({
-      url: `${SITE_URL}${course.href}`,
-      changeFrequency: 'weekly',
-      priority: 0.7,
-    });
-  }
+  try {
+    for (const course of await getPublicCourses('am_nhac')) {
+      entries.push({
+        url: `${SITE_URL}${course.href}`,
+        changeFrequency: 'weekly',
+        priority: 0.7,
+      });
+    }
 
-  const { posts } = getPublicPosts({ limit: 50 });
-  for (const post of posts) {
-    entries.push({
-      url: `${SITE_URL}/tin-tuc-su-kien/${post.slug}`,
-      changeFrequency: 'monthly',
-      priority: 0.6,
-    });
+    const { posts } = await getPublicPosts({ limit: 50 });
+    for (const post of posts) {
+      entries.push({
+        url: `${SITE_URL}/tin-tuc-su-kien/${post.slug}`,
+        changeFrequency: 'monthly',
+        priority: 0.6,
+      });
+    }
+  } catch {
+    // Allow build without live DB
   }
 
   return entries;
