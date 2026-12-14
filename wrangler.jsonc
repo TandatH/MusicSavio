@@ -6,6 +6,16 @@
     "nodejs_compat"
   ],
   "main": "vinext/server/fetch-handler",
+  "routes": [
+    {
+      "pattern": "musicsavio.site",
+      "custom_domain": true
+    },
+    {
+      "pattern": "www.musicsavio.site",
+      "custom_domain": true
+    }
+  ],
   "hyperdrive": [
     {
       "binding": "HYPERDRIVE",
