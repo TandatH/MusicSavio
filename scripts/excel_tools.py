@@ -175,8 +175,8 @@ def build_template_workbook(db_path=None):
     style_header_row(ws_hv, 3, hv_headers)
 
     sample_students = [
-        (1, "An", "Lê Thụy Tâm An", "30/01/2016", 2016, "Chị Diệu Trang", "0909759026", "Âm nhạc", "Piano", "2HV", "CB 2&3", "Adventures Level 2A", "12/10/2026", "Công giáo", "Nữ", branches[0], "Sr Mỹ Anh", "2,4", "17:00-17:45", "Piano 2HV 12b_CB 2&3", 275000, 12, 0, "12/10/2026", "Học viên mẫu Piano"),
-        (2, "Gia Huy", "Phạm Gia Huy", "11/03/2014", 2014, "Anh Hoàng Dũng", "0977889900", "Âm nhạc", "Guitar", "Nhóm", "CB 1", "Guitar Đệm hát Cơ bản", "22/10/2026", "Công giáo", "Nam", branches[0], "Sr Bích", "5,7", "18:30-19:30", "Guitar Đệm hát Nhóm 12b_CB", 150000, 12, 100000, "22/10/2026", "Giảm HP anh em ruột"),
+        (1, "An", "Lê Thụy Tâm An", "30/01/2016", 2016, "Chị Diệu Trang", "0909759026", "Âm nhạc", "Piano", "Nhóm", "SC1", "HP 1A", "15/12/2026", "Công giáo", "Nữ", branches[0], "Sr Mỹ Anh", "2,4", "17:00-18:00", "SC1 & SC2_N_24b", 145833, 24, 0, "15/12/2026", "Mẫu Piano thường"),
+        (2, "Khôi", "Nguyễn Minh Khôi", "14/05/2015", 2015, "Anh Quốc Bảo", "0903112244", "Âm nhạc", "Piano LCM", "2HV", "LCM 3", "LCM Grade 3", "15/12/2026", "Không", "Nam", branches[0], "Sr Hà", "3,5", "18:00-19:00", "LCM 3_2HV", 381667, 30, 0, "15/12/2026", "Mẫu Luyện thi LCM"),
     ]
 
     for idx, row_vals in enumerate(sample_students):
@@ -214,21 +214,20 @@ def build_template_workbook(db_path=None):
             style_data_cell(cell, r - 4, align=align, num_format=fmt)
 
     # Data Validations on DS HỌC VIÊN
-    def add_list_dv(ws, formula_or_csv, cell_range):
-        dv = DataValidation(type="list", formula1=formula_or_csv, allow_blank=True)
+    def add_list_dv(ws, formula_or_csv, cell_range, error_style="information"):
+        dv = DataValidation(type="list", formula1=formula_or_csv, allow_blank=True, errorStyle=error_style)
         ws.add_data_validation(dv)
         dv.add(cell_range)
 
-    add_list_dv(ws_hv, '"Âm nhạc"', "H4:H50")
-    add_list_dv(ws_hv, '"Piano,Guitar,Trống,Thanh nhạc,Violin,Kèn / Ukulele"', "I4:I50")
-    add_list_dv(ws_hv, '"Cá nhân,2HV,Nhóm"', "J4:J50")
-    add_list_dv(ws_hv, '"SC 1,SC 2,SC 3,CB 1,CB 2,CB 3,TC 1,TC 2,TC 3,NC"', "K4:K50")
-    add_list_dv(ws_hv, '"Nữ,Nam"', "O4:O50")
-    add_list_dv(ws_hv, '"2,4,3,5,4,6,7,CN,2,6,3,7"', "R4:R50")
-    add_list_dv(ws_hv, '"8,12,16,24"', "V4:V50")
+    add_list_dv(ws_hv, '"Âm nhạc"', "H4:H100")
+    add_list_dv(ws_hv, '"Piano,Piano LCM,Guitar,Trống,Thanh nhạc,Violin,Kèn / Ukulele"', "I4:I100")
+    add_list_dv(ws_hv, '"Nhóm,Cá nhân 30\',Cá nhân 45\',2HV"', "J4:J100")
+    add_list_dv(ws_hv, '"SC1,SC2,SC3,CB1,CB2,CB3,TC1,TC2,TC3,NC,ĐB,LCM 1,LCM 2,LCM 3,LCM 4,LCM 5,LCM 6,LCM 7,LCM 8"', "K4:K100")
+    add_list_dv(ws_hv, '"Nữ,Nam"', "O4:O100")
+    add_list_dv(ws_hv, '"24,12,8,57,30"', "V4:V100")
 
-    hv_widths = [6, 12, 22, 13, 10, 18, 14, 12, 14, 11, 11, 24, 13, 12, 10, 20, 15, 11, 14, 26, 14, 10, 15, 13, 16, 13, 24]
-    apply_sheet_chrome(ws_hv, "D4", hv_widths, 50)
+    hv_widths = [6, 12, 22, 13, 10, 18, 14, 12, 14, 14, 11, 24, 13, 12, 10, 20, 15, 11, 14, 26, 14, 10, 15, 13, 16, 13, 24]
+    apply_sheet_chrome(ws_hv, "D4", hv_widths, 100)
 
     # 2. Sheet KHÓA HỌC
     ws_kh = wb.create_sheet("KHÓA HỌC")
@@ -245,7 +244,7 @@ def build_template_workbook(db_path=None):
             if ci == 2:
                 style_dept_badge(cell, c["department"])
     if courses:
-        add_list_dv(ws_hv, f"='KHÓA HỌC'!$F$4:$F${3 + len(courses)}", "T4:T50")
+        add_list_dv(ws_hv, f"='KHÓA HỌC'!$F$4:$F${3 + len(courses)}", "T4:T100")
     apply_sheet_chrome(ws_kh, "A4", [6, 13, 14, 12, 12, 30, 10, 16, 16, 16], max(4, 3 + len(courses)))
 
     # 3. Sheet GIÁO VIÊN
@@ -263,7 +262,7 @@ def build_template_workbook(db_path=None):
             if ci == 3:
                 style_dept_badge(cell, t["department"])
     if teachers:
-        add_list_dv(ws_hv, f"='GIÁO VIÊN'!$B$4:$B${3 + len(teachers)}", "Q4:Q50")
+        add_list_dv(ws_hv, f"='GIÁO VIÊN'!$B$4:$B${3 + len(teachers)}", "Q4:Q100")
     apply_sheet_chrome(ws_gv, "A4", [22, 14, 13, 24, 14, 24, 22, 14, 14, 15, 20, 20], max(4, 3 + len(teachers)))
 
     # 4. Sheet GIÁO TRÌNH
@@ -284,7 +283,7 @@ def build_template_workbook(db_path=None):
                 cell.fill = FILL_DANGER
                 cell.font = Font(name="Calibri", size=10, bold=True, color=DANGER_FG)
     if curriculums:
-        add_list_dv(ws_hv, f"='GIÁO TRÌNH'!$A$4:$A${3 + len(curriculums)}", "L4:L50")
+        add_list_dv(ws_hv, f"='GIÁO TRÌNH'!$A$4:$A${3 + len(curriculums)}", "L4:L100")
     apply_sheet_chrome(ws_gt, "A4", [30, 13, 13, 13, 14, 10, 11, 10, 11, 18], max(4, 3 + len(curriculums)))
 
     # 5. Sheet NGÀY LỄ NGHỈ

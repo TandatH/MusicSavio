@@ -14,6 +14,7 @@ import { convertPlaceholdersToPg } from '../lib/db-adapter.mjs';
 import { execFileSync } from 'node:child_process';
 import {
   buildFilteredStudentsExcelBuffer,
+  buildTemplateWorkbookBuffer,
   closeDb,
   computeTeacherPayroll,
   enrichCheckinsWithShiftStatus,
@@ -902,6 +903,90 @@ test('Piano catalog sync, curriculum upgrade, invoice sync, and Parent Portal re
     assert.equal(portalInv.title, 'Học phí SC3 & CB1_N_24b');
     assert.equal(portalInv.total_amount, 3650000);
     assert.equal(portalInv.balance, 2650000);
+  } finally {
+    closeDb();
+    db.close();
+    if (prevEnv === undefined) delete process.env.CENTER_DB_PATH;
+    else process.env.CENTER_DB_PATH = prevEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Web Excel import template includes native Excel dropdowns, live formulas, and supports round-trip auto-pricing import', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-tpl-dv-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const prevEnv = process.env.CENTER_DB_PATH;
+  process.env.CENTER_DB_PATH = dbPath;
+  closeDb();
+  const db = initDatabase(dbPath);
+  try {
+    const buf = await buildTemplateWorkbookBuffer();
+    const outPath = path.join(tmpDir, 'web-template.xlsx');
+    fs.writeFileSync(outPath, buf);
+
+    // 1. Verify openpyxl parses the generated OOXML cleanly and sees all dropdown data validations
+    const pyCheck = execFileSync(
+      'python',
+      [
+        '-c',
+        `import json, openpyxl, sys
+wb = openpyxl.load_workbook(sys.argv[1], data_only=False)
+ws = wb['DS HỌC VIÊN']
+dvs = [{'sqref': str(dv.sqref), 'formula1': dv.formula1, 'type': dv.type, 'showDropDown': dv.showDropDown} for dv in ws.data_validations.dataValidation]
+print(json.dumps({
+  'sheets': wb.sheetnames,
+  'dvs': dvs,
+  'q2': ws['Q2'].value,
+  'r2': ws['R2'].value,
+  's2': ws['S2'].value,
+  'v2': ws['V2'].value,
+}, ensure_ascii=False))`,
+        outPath,
+      ],
+      { encoding: 'utf8' }
+    );
+    const info = JSON.parse(pyCheck);
+    assert.deepEqual(info.sheets, ['DS HỌC VIÊN', 'KHÓA HỌC', 'BẢNG GIÁ KHÓA HỌC', 'DANH MỤC']);
+    assert.ok(info.dvs.length >= 11);
+
+    const dvMap = Object.fromEntries(info.dvs.map((d) => [d.sqref, d]));
+    assert.ok(dvMap['N2:N200'], 'Missing GIÁO TRÌNH dropdown on N2:N200');
+    assert.ok(dvMap['O2:O200'], 'Missing HÌNH THỨC dropdown on O2:O200');
+    assert.ok(dvMap['P2:P200'], 'Missing SỐ BUỔI dropdown on P2:P200');
+    assert.ok(dvMap['R2:R200'], 'Missing KHÓA HỌC dropdown on R2:R200');
+    assert.ok(dvMap['W2:W200'], 'Missing GIÁO VIÊN dropdown on W2:W200');
+    assert.ok(dvMap['X2:X200'], 'Missing NGÀY HỌC dropdown on X2:X200');
+    // Crucial OOXML check: showDropDown must NOT be True (True hides dropdown button in Excel)
+    for (const d of info.dvs) {
+      assert.notEqual(d.showDropDown, true);
+    }
+    assert.match(String(info.q2), /VLOOKUP\(N2/);
+    assert.match(String(info.r2), /BẢNG GIÁ KHÓA HỌC/);
+    assert.match(String(info.s2), /KHÓA HỌC/);
+    assert.match(String(info.v2), /MAX\(0,S2/);
+
+    // 2. Round-trip import: user enters only Name + Giáo trình + Hình thức + Số buổi (no cached formula values)
+    const wb = XLSX.read(buf, { type: 'buffer' });
+    const ws = wb.Sheets['DS HỌC VIÊN'];
+    ws['C4'] = { t: 's', v: 'Bình' };
+    ws['D4'] = { t: 's', v: 'Trần Minh Bình' };
+    ws['N4'] = { t: 's', v: 'Adv 2B' };
+    ws['O4'] = { t: 's', v: '2HV' };
+    ws['P4'] = { t: 'n', v: 12 };
+    ws['X4'] = { t: 's', v: '3,5' };
+    ws['Y4'] = { t: 's', v: '18:00-19:00' };
+    const modifiedBuf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+
+    const importRes = await importStudentsFromExcelBuffer(modifiedBuf);
+    assert.equal(importRes.importedStudents, 1);
+    const st = db.prepare("SELECT id FROM students WHERE full_name = 'Trần Minh Bình'").get();
+    assert.ok(st);
+    const enr = db.prepare('SELECT * FROM enrollments WHERE student_id = ?').get(st.id);
+    assert.equal(enr.curriculum_name, 'Adv 2B');
+    assert.equal(enr.level, 'SC3');
+    assert.equal(enr.class_format, '2HV');
+    assert.equal(enr.course_name, 'SC3 & CB1_2HV_12b');
+    assert.equal(enr.final_fee, 3240000);
   } finally {
     closeDb();
     db.close();
