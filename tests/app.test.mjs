@@ -935,11 +935,12 @@ ws = wb['DS HỌC VIÊN']
 dvs = [{'sqref': str(dv.sqref), 'formula1': dv.formula1, 'type': dv.type, 'showDropDown': dv.showDropDown} for dv in ws.data_validations.dataValidation]
 print(json.dumps({
   'sheets': wb.sheetnames,
+  'headers': [ws.cell(1, c).value for c in range(1, 29)],
   'dvs': dvs,
-  'q2': ws['Q2'].value,
+  'o2': ws['O2'].value,
   'r2': ws['R2'].value,
-  's2': ws['S2'].value,
-  'v2': ws['V2'].value,
+  'x2': ws['X2'].value,
+  'y2': ws['Y2'].value,
 }, ensure_ascii=False))`,
         outPath,
       ],
@@ -947,34 +948,41 @@ print(json.dumps({
     );
     const info = JSON.parse(pyCheck);
     assert.deepEqual(info.sheets, ['DS HỌC VIÊN', 'KHÓA HỌC', 'BẢNG GIÁ KHÓA HỌC', 'DANH MỤC']);
+    // Exact original 28 column headers preserved in identical order
+    assert.deepEqual(info.headers, [
+      'STT', 'MÃ HV', 'TÊN', 'HỌ VÀ TÊN HV', 'NGÀY SINH', 'NĂM SINH', 'GIỚI TÍNH', 'TÔN GIÁO',
+      'TÊN PHỤ HUYNH', 'ĐIỆN THOẠI', 'CƠ SỞ', 'PHÂN MÔN', 'BỘ MÔN', 'HÌNH THỨC', 'TRÌNH ĐỘ',
+      'GIÁO TRÌNH', 'NGÀY ĐỔI GT', 'KHÓA HỌC', 'GIÁO VIÊN', 'NGÀY HỌC', 'GIỜ HỌC',
+      'NGÀY BẮT ĐẦU', 'SỐ BUỔI', 'MỨC HP/BUỔI', 'MỨC HP', 'GIẢM HP', 'CÁC CUỘC THI & CHỨNG CHỈ', 'GHI CHÚ',
+    ]);
     assert.ok(info.dvs.length >= 11);
 
     const dvMap = Object.fromEntries(info.dvs.map((d) => [d.sqref, d]));
-    assert.ok(dvMap['N2:N200'], 'Missing GIÁO TRÌNH dropdown on N2:N200');
-    assert.ok(dvMap['O2:O200'], 'Missing HÌNH THỨC dropdown on O2:O200');
-    assert.ok(dvMap['P2:P200'], 'Missing SỐ BUỔI dropdown on P2:P200');
+    assert.ok(dvMap['N2:N200'], 'Missing HÌNH THỨC dropdown on N2:N200');
+    assert.ok(dvMap['P2:P200'], 'Missing GIÁO TRÌNH dropdown on P2:P200');
     assert.ok(dvMap['R2:R200'], 'Missing KHÓA HỌC dropdown on R2:R200');
-    assert.ok(dvMap['W2:W200'], 'Missing GIÁO VIÊN dropdown on W2:W200');
-    assert.ok(dvMap['X2:X200'], 'Missing NGÀY HỌC dropdown on X2:X200');
+    assert.ok(dvMap['S2:S200'], 'Missing GIÁO VIÊN dropdown on S2:S200');
+    assert.ok(dvMap['T2:T200'], 'Missing NGÀY HỌC dropdown on T2:T200');
+    assert.ok(dvMap['W2:W200'], 'Missing SỐ BUỔI dropdown on W2:W200');
     // Crucial OOXML check: showDropDown must NOT be True (True hides dropdown button in Excel)
     for (const d of info.dvs) {
       assert.notEqual(d.showDropDown, true);
     }
-    assert.match(String(info.q2), /VLOOKUP\(N2/);
+    assert.match(String(info.o2), /VLOOKUP\(P2/);
     assert.match(String(info.r2), /BẢNG GIÁ KHÓA HỌC/);
-    assert.match(String(info.s2), /KHÓA HỌC/);
-    assert.match(String(info.v2), /MAX\(0,S2/);
+    assert.match(String(info.y2), /KHÓA HỌC/);
+    assert.match(String(info.x2), /ROUND\(Y2\/W2,0\)/);
 
-    // 2. Round-trip import: user enters only Name + Giáo trình + Hình thức + Số buổi (no cached formula values)
+    // 2. Round-trip import: user enters only Name + Hình thức (N) + Giáo trình (P) + Số buổi (W)
     const wb = XLSX.read(buf, { type: 'buffer' });
     const ws = wb.Sheets['DS HỌC VIÊN'];
-    ws['C4'] = { t: 's', v: 'Bình' };
-    ws['D4'] = { t: 's', v: 'Trần Minh Bình' };
-    ws['N4'] = { t: 's', v: 'Adv 2B' };
-    ws['O4'] = { t: 's', v: '2HV' };
-    ws['P4'] = { t: 'n', v: 12 };
-    ws['X4'] = { t: 's', v: '3,5' };
-    ws['Y4'] = { t: 's', v: '18:00-19:00' };
+    ws['C3'] = { t: 's', v: 'Bình' };
+    ws['D3'] = { t: 's', v: 'Trần Minh Bình' };
+    ws['N3'] = { t: 's', v: '2HV' };
+    ws['P3'] = { t: 's', v: 'Adv 2B' };
+    ws['T3'] = { t: 's', v: '3,5' };
+    ws['U3'] = { t: 's', v: '18:00-19:00' };
+    ws['W3'] = { t: 'n', v: 12 };
     const modifiedBuf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
 
     const importRes = await importStudentsFromExcelBuffer(modifiedBuf);

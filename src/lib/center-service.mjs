@@ -1000,7 +1000,7 @@ export async function buildTemplateWorkbookBuffer() {
     ]);
   }
 
-  // Build sheet 1: "DS HỌC VIÊN" with 2 sample rows + 198 ready-to-fill rows (2..200)
+  // Build sheet 1: "DS HỌC VIÊN" — KEEP EXACT ORIGINAL 28 COLUMNS (A..AB), only add dropdowns & auto formulas
   const MAX_INPUT_ROW = 200;
   const hvHeaders = [
     'STT',
@@ -1016,46 +1016,46 @@ export async function buildTemplateWorkbookBuffer() {
     'CƠ SỞ',
     'PHÂN MÔN',
     'BỘ MÔN',
-    'GIÁO TRÌNH',
     'HÌNH THỨC',
-    'SỐ BUỔI',
     'TRÌNH ĐỘ',
+    'GIÁO TRÌNH',
+    'NGÀY ĐỔI GT',
     'KHÓA HỌC',
-    'MỨC HP',
-    'MỨC HP/BUỔI',
-    'GIẢM HP',
-    'THÀNH TIỀN',
     'GIÁO VIÊN',
     'NGÀY HỌC',
     'GIỜ HỌC',
     'NGÀY BẮT ĐẦU',
-    'NGÀY ĐỔI GT',
+    'SỐ BUỔI',
+    'MỨC HP/BUỔI',
+    'MỨC HP',
+    'GIẢM HP',
     'CÁC CUỘC THI & CHỨNG CHỈ',
     'GHI CHÚ',
   ];
 
+  // Column map (exact original order):
+  // N = HÌNH THỨC, O = TRÌNH ĐỘ, P = GIÁO TRÌNH, R = KHÓA HỌC, W = SỐ BUỔI, X = MỨC HP/BUỔI, Y = MỨC HP
   const makeAutoFormulas = (r) => ({
     stt: { t: 'n', f: `IF(D${r}="","",ROW()-1)` },
-    level: { t: 's', f: `IF(N${r}="","",IFERROR(VLOOKUP(N${r},'DANH MỤC'!$A$2:$C$${currLastRow},2,FALSE),""))` },
+    level: { t: 's', f: `IF(P${r}="","",IFERROR(VLOOKUP(P${r},'DANH MỤC'!$A$2:$C$${currLastRow},2,FALSE),""))` },
     course: {
       t: 's',
-      f: `IF(OR(N${r}="",O${r}="",P${r}=""),"",IFERROR(VLOOKUP(VLOOKUP(N${r},'DANH MỤC'!$A$2:$C$${currLastRow},3,FALSE)&"|"&O${r}&"|"&P${r},'BẢNG GIÁ KHÓA HỌC'!$A$2:$G$${lookupLastRow},2,FALSE),""))`,
+      f: `IF(OR(P${r}="",N${r}="",W${r}=""),"",IFERROR(VLOOKUP(VLOOKUP(P${r},'DANH MỤC'!$A$2:$C$${currLastRow},3,FALSE)&"|"&N${r}&"|"&W${r},'BẢNG GIÁ KHÓA HỌC'!$A$2:$G$${lookupLastRow},2,FALSE),""))`,
     },
+    perSession: { t: 'n', f: `IF(OR(Y${r}="",W${r}=""),"",ROUND(Y${r}/W${r},0))` },
     tuition: {
       t: 'n',
       f: `IF(R${r}="","",IFERROR(VLOOKUP(R${r},'KHÓA HỌC'!$A$2:$F$${courseLastRow},6,FALSE),""))`,
     },
-    perSession: { t: 'n', f: `IF(OR(S${r}="",P${r}=""),"",ROUND(S${r}/P${r},0))` },
-    finalFee: { t: 'n', f: `IF(S${r}="","",MAX(0,S${r}-IF(U${r}="",0,U${r})))` },
   });
 
-  const sample1Formulas = makeAutoFormulas(2);
-  const sample2Formulas = makeAutoFormulas(3);
+  const sampleFormulas = makeAutoFormulas(2);
+  const samplePrice = livePriceByName.get('sc1 & sc2_cn 30_12b') || 3060000;
 
   const hvRows = [
     hvHeaders,
     [
-      { ...sample1Formulas.stt, v: 1 },
+      { ...sampleFormulas.stt, v: 1 },
       'HV001',
       'An',
       'Lê Thụy Tâm An',
@@ -1068,63 +1068,29 @@ export async function buildTemplateWorkbookBuffer() {
       branchNames[0],
       'Âm nhạc',
       'Piano',
-      'HP 1A',
-      'Nhóm',
-      24,
-      { ...sample1Formulas.level, v: 'SC1' },
-      { ...sample1Formulas.course, v: 'SC1 & SC2_N_24b' },
-      { ...sample1Formulas.tuition, v: livePriceByName.get('sc1 & sc2_n_24b') || 3500000 },
-      { ...sample1Formulas.perSession, v: Math.round((livePriceByName.get('sc1 & sc2_n_24b') || 3500000) / 24) },
-      0,
-      { ...sample1Formulas.finalFee, v: livePriceByName.get('sc1 & sc2_n_24b') || 3500000 },
+      "Cá nhân 30'",
+      { ...sampleFormulas.level, v: 'SC2' },
+      'Adv 1',
+      today,
+      { ...sampleFormulas.course, v: 'SC1 & SC2_CN 30_12b' },
       teacherNames[0],
       '2,4',
-      '17:00-18:00',
+      '17:00-17:45',
       today,
-      today,
-      '',
-      'Mẫu Piano thường — chọn 3 cột N, O, P để tự nhảy Khóa học & Học phí',
-    ],
-    [
-      { ...sample2Formulas.stt, v: 2 },
-      '',
-      'Khôi',
-      'Nguyễn Minh Khôi',
-      '2015-05-14',
-      2015,
-      'Nam',
-      'Không',
-      'Anh Quốc Bảo',
-      '0903112244',
-      branchNames[0],
-      'Âm nhạc',
-      'Piano LCM',
-      'LCM Grade 3',
-      '2HV',
-      30,
-      { ...sample2Formulas.level, v: 'LCM 3' },
-      { ...sample2Formulas.course, v: 'LCM 3_2HV' },
-      { ...sample2Formulas.tuition, v: livePriceByName.get('lcm 3_2hv') || 11450000 },
-      { ...sample2Formulas.perSession, v: Math.round((livePriceByName.get('lcm 3_2hv') || 11450000) / 30) },
+      12,
+      { ...sampleFormulas.perSession, v: Math.round(samplePrice / 12) },
+      { ...sampleFormulas.tuition, v: samplePrice },
       0,
-      { ...sample2Formulas.finalFee, v: livePriceByName.get('lcm 3_2hv') || 11450000 },
-      teacherNames[1] || teacherNames[0],
-      '3,5',
-      '18:00-19:00',
-      today,
-      today,
       '',
-      'Mẫu Luyện thi LCM — tự tra giá LCM theo Giáo trình + Hình thức',
+      '',
     ],
   ];
 
-  for (let r = 4; r <= MAX_INPUT_ROW; r += 1) {
+  for (let r = 3; r <= MAX_INPUT_ROW; r += 1) {
     const f = makeAutoFormulas(r);
     hvRows.push([
       f.stt, '', '', '', '', '', '', '', '', '', '', '', '',
-      '', '', '',
-      f.level, f.course, f.tuition, f.perSession, '', f.finalFee,
-      '', '', '', '', '', '', '',
+      '', f.level, '', '', f.course, '', '', '', '', '', f.perSession, f.tuition, '', '', '',
     ]);
   }
 
@@ -1132,11 +1098,11 @@ export async function buildTemplateWorkbookBuffer() {
   wsHv['!cols'] = [
     { wch: 5 },  { wch: 10 }, { wch: 12 }, { wch: 24 }, { wch: 12 }, { wch: 10 },
     { wch: 10 }, { wch: 12 }, { wch: 20 }, { wch: 14 }, { wch: 14 }, { wch: 11 },
-    { wch: 13 }, { wch: 22 }, { wch: 14 }, { wch: 10 }, { wch: 11 }, { wch: 22 },
-    { wch: 14 }, { wch: 14 }, { wch: 12 }, { wch: 15 }, { wch: 14 }, { wch: 11 },
-    { wch: 13 }, { wch: 13 }, { wch: 13 }, { wch: 26 }, { wch: 30 },
+    { wch: 13 }, { wch: 14 }, { wch: 11 }, { wch: 22 }, { wch: 13 }, { wch: 24 },
+    { wch: 14 }, { wch: 11 }, { wch: 13 }, { wch: 13 }, { wch: 10 }, { wch: 14 },
+    { wch: 14 }, { wch: 12 }, { wch: 26 }, { wch: 26 },
   ];
-  wsHv['!autofilter'] = { ref: `A1:AC${MAX_INPUT_ROW}` };
+  wsHv['!autofilter'] = { ref: `A1:AB${MAX_INPUT_ROW}` };
 
   const wsCourse = XLSX.utils.aoa_to_sheet(courseSheetRows);
   wsCourse['!cols'] = [
@@ -1169,34 +1135,34 @@ export async function buildTemplateWorkbookBuffer() {
     { sqref: `M2:M${MAX_INPUT_ROW}`, formula1: `'DANH MỤC'!$K$2:$K$${1 + subjectChoices.length}`, errorStyle: 'information' },
     {
       sqref: `N2:N${MAX_INPUT_ROW}`,
-      formula1: `'DANH MỤC'!$A$2:$A$${currLastRow}`,
-      errorStyle: 'information',
-      promptTitle: '1. Chọn Giáo trình',
-      prompt: 'Chọn giáo trình Piano hoặc LCM để tự động điền Trình độ, Khóa học và Học phí.',
-    },
-    {
-      sqref: `O2:O${MAX_INPUT_ROW}`,
       formula1: `'DANH MỤC'!$D$2:$D$${1 + formatNames.length}`,
       errorStyle: 'information',
-      promptTitle: '2. Chọn Hình thức lớp',
+      promptTitle: 'Chọn Hình thức lớp',
       prompt: "Chọn Nhóm, Cá nhân 30', Cá nhân 45' hoặc 2HV.",
     },
     {
       sqref: `P2:P${MAX_INPUT_ROW}`,
-      formula1: `'DANH MỤC'!$E$2:$E$${1 + sessionChoices.length}`,
+      formula1: `'DANH MỤC'!$A$2:$A$${currLastRow}`,
       errorStyle: 'information',
-      promptTitle: '3. Chọn Số buổi',
-      prompt: 'Khóa thường: Nhóm (8/12/24), Cá nhân & 2HV (12). LCM: Nhóm (57), 2HV & CN 45\' (30).',
+      promptTitle: 'Chọn Giáo trình',
+      prompt: 'Chọn giáo trình Piano hoặc LCM để tự động điền Trình độ (O), Khóa học (R) và Mức HP (Y).',
     },
     {
       sqref: `R2:R${MAX_INPUT_ROW}`,
       formula1: `'KHÓA HỌC'!$A$2:$A$${courseLastRow}`,
       errorStyle: 'information',
       promptTitle: 'Khóa học (Tự động hoặc chọn tay)',
-      prompt: 'Tự động điền khi chọn Giáo trình + Hình thức + Số buổi. Với Guitar/Trống/Violin/Thanh nhạc có thể chọn trực tiếp từ danh sách.',
+      prompt: 'Tự động điền khi chọn Giáo trình (P) + Hình thức (N) + Số buổi (W). Với môn khác có thể xổ xuống chọn trực tiếp.',
     },
-    { sqref: `W2:W${MAX_INPUT_ROW}`, formula1: `'DANH MỤC'!$G$2:$G$${1 + teacherNames.length}`, errorStyle: 'information' },
-    { sqref: `X2:X${MAX_INPUT_ROW}`, formula1: `'DANH MỤC'!$H$2:$H$${1 + studyDayChoices.length}`, errorStyle: 'information' },
+    { sqref: `S2:S${MAX_INPUT_ROW}`, formula1: `'DANH MỤC'!$G$2:$G$${1 + teacherNames.length}`, errorStyle: 'information' },
+    { sqref: `T2:T${MAX_INPUT_ROW}`, formula1: `'DANH MỤC'!$H$2:$H$${1 + studyDayChoices.length}`, errorStyle: 'information' },
+    {
+      sqref: `W2:W${MAX_INPUT_ROW}`,
+      formula1: `'DANH MỤC'!$E$2:$E$${1 + sessionChoices.length}`,
+      errorStyle: 'information',
+      promptTitle: 'Chọn Số buổi',
+      prompt: "Khóa thường: Nhóm (8/12/24), Cá nhân & 2HV (12). LCM: Nhóm (57), 2HV & CN 45' (30).",
+    },
   ];
 
   return injectXlsxDropdowns(
