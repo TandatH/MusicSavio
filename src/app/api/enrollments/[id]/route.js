@@ -1,4 +1,14 @@
-import { checkCandidateConflicts, getDb, logStudentHistory, recalculateEnrollment, requireApiUser } from '../../../../lib/center-service.mjs';
+import {
+  checkCandidateConflicts,
+  ensureResolvedPianoCourse,
+  getDb,
+  isIndividualClassFormat,
+  logStudentHistory,
+  recalculateEnrollment,
+  requireApiUser,
+  syncEnrollmentInvoice,
+  todayISO,
+} from '../../../../lib/center-service.mjs';
 
 export async function PUT(req, { params }) {
   const auth = await requireApiUser(req, 'canManageStudents');
@@ -16,6 +26,56 @@ export async function PUT(req, { params }) {
   const nextRoom = body.room ?? existing.room;
   const nextStatus = body.status ?? existing.status;
   const nextStart = body.start_date ?? existing.start_date;
+
+  const incomingCurriculum = body.curriculum_name !== undefined ? String(body.curriculum_name || '').trim() : existing.curriculum_name;
+  const incomingFormat = body.class_format !== undefined ? String(body.class_format || '').trim() : existing.class_format;
+  const incomingSessions = body.total_sessions !== undefined ? Math.max(1, Number(body.total_sessions) || existing.total_sessions) : existing.total_sessions;
+  const incomingLevel = body.level !== undefined ? String(body.level || '').trim() : existing.level;
+
+  const courseVarsChanged =
+    incomingCurriculum !== (existing.curriculum_name || '') ||
+    incomingFormat !== (existing.class_format || '') ||
+    Number(incomingSessions) !== Number(existing.total_sessions);
+
+  let resolvedPiano = null;
+  if (courseVarsChanged && incomingCurriculum && body.auto_upgrade_course !== false) {
+    resolvedPiano = await ensureResolvedPianoCourse(db, {
+      curriculumName: incomingCurriculum,
+      classFormat: incomingFormat,
+      sessionsCount: incomingSessions,
+      fallbackLevel: incomingLevel,
+    });
+  }
+
+  const nextClassFormat = resolvedPiano?.classFormat || incomingFormat || existing.class_format;
+  const nextLevel = resolvedPiano?.level || incomingLevel || existing.level;
+  const nextCurriculum = resolvedPiano?.curriculumName || incomingCurriculum;
+  const nextSubject = resolvedPiano?.subject || body.subject || existing.subject;
+  const nextCourseId =
+    body.course_id !== undefined
+      ? (body.course_id ? Number(body.course_id) : null)
+      : resolvedPiano?.courseId ?? existing.course_id;
+  const nextCourseName =
+    body.course_name !== undefined && String(body.course_name).trim()
+      ? String(body.course_name).trim()
+      : resolvedPiano?.courseName || existing.course_name;
+  const nextTotalSessions = resolvedPiano?.sessionsCount || incomingSessions;
+
+  const nextDiscount =
+    body.discount_amount !== undefined ? Math.max(0, Number(body.discount_amount) || 0) : Number(existing.discount_amount || 0);
+  const nextTuitionFee =
+    body.tuition_fee !== undefined && Number(body.tuition_fee) >= 0
+      ? Number(body.tuition_fee)
+      : resolvedPiano
+      ? resolvedPiano.tuitionFee
+      : Number(existing.tuition_fee || 0);
+  const nextFeePerSession =
+    body.fee_per_session !== undefined && Number(body.fee_per_session) >= 0
+      ? Number(body.fee_per_session)
+      : resolvedPiano
+      ? resolvedPiano.feePerSession
+      : Math.round(nextTuitionFee / Math.max(1, nextTotalSessions));
+  const nextFinalFee = Math.max(0, nextTuitionFee - nextDiscount);
 
   if (nextStatus === 'Đang học') {
     const conflicts = await checkCandidateConflicts({
@@ -37,7 +97,7 @@ export async function PUT(req, { params }) {
       );
     }
     const hardConflict = conflicts.find(
-      (c) => (c.sameTeacher || c.sameRoom) && (existing.class_format === 'Cá nhân' || c.class_format === 'Cá nhân')
+      (c) => (c.sameTeacher || c.sameRoom) && (isIndividualClassFormat(nextClassFormat) || isIndividualClassFormat(c.class_format))
     );
     if (hardConflict && !body.force_conflict) {
       return Response.json(
@@ -50,29 +110,77 @@ export async function PUT(req, { params }) {
     }
   }
 
-  await db.run(`UPDATE enrollments SET teacher_id = ?, branch_id = ?, study_days = ?, study_time = ?, room = ?,
-     status = ?, level = ?, curriculum_name = ?, total_sessions = ?, start_date = ? WHERE id = ?`, nextTeacherId,
+  await db.run(
+    `UPDATE enrollments
+     SET teacher_id = ?, branch_id = ?, study_days = ?, study_time = ?, room = ?,
+         status = ?, subject = ?, class_format = ?, level = ?, curriculum_name = ?,
+         course_id = ?, course_name = ?, total_sessions = ?,
+         fee_per_session = ?, tuition_fee = ?, discount_amount = ?, final_fee = ?,
+         start_date = ?
+     WHERE id = ?`,
+    nextTeacherId,
     body.branch_id ? Number(body.branch_id) : existing.branch_id,
     nextDays,
     nextTime,
     nextRoom,
     nextStatus,
-    body.level ?? existing.level,
-    body.curriculum_name ?? existing.curriculum_name,
-    body.total_sessions ? Number(body.total_sessions) : existing.total_sessions,
+    nextSubject,
+    nextClassFormat,
+    nextLevel,
+    nextCurriculum,
+    nextCourseId,
+    nextCourseName,
+    nextTotalSessions,
+    nextFeePerSession,
+    nextTuitionFee,
+    nextDiscount,
+    nextFinalFee,
     nextStart,
-    enrId);
+    enrId
+  );
 
   const updated = await recalculateEnrollment(db, enrId);
 
-  // Sync invoice course date range if linked
+  let invoiceSync = { updated: false };
   if (updated) {
-    await db.run('UPDATE invoices SET course_start_date = ?, course_end_date = ? WHERE enrollment_id = ?', updated.start_date,
-      updated.expected_end_date,
-      enrId);
+    const pricingOrCourseChanged =
+      nextCourseName !== existing.course_name ||
+      Number(nextFinalFee) !== Number(existing.final_fee);
+
+    if (pricingOrCourseChanged && body.sync_invoice !== false) {
+      invoiceSync = await syncEnrollmentInvoice(db, updated, {
+        reason: `Cập nhật khóa ${existing.course_name} → ${updated.course_name}`,
+      });
+    } else {
+      await db.run(
+        'UPDATE invoices SET course_start_date = ?, course_end_date = ? WHERE enrollment_id = ?',
+        updated.start_date,
+        updated.expected_end_date,
+        enrId
+      );
+    }
+  }
+
+  if (nextCurriculum && nextCurriculum !== (existing.curriculum_name || '')) {
+    await db.run(
+      'INSERT INTO curriculum_history (student_id, enrollment_id, curriculum_name, level, changed_date, note) VALUES (?, ?, ?, ?, ?, ?)',
+      existing.student_id,
+      enrId,
+      nextCurriculum,
+      nextLevel,
+      todayISO(),
+      body.change_reason || `Tự động nâng khóa: ${existing.course_name} → ${nextCourseName}`
+    );
   }
 
   const changes = [];
+  if (nextCurriculum !== (existing.curriculum_name || '')) changes.push(`Giáo trình: ${existing.curriculum_name || '—'} → ${nextCurriculum}`);
+  if (nextLevel !== (existing.level || '')) changes.push(`Trình độ: ${existing.level || '—'} → ${nextLevel}`);
+  if (nextClassFormat !== existing.class_format) changes.push(`Hình thức: ${existing.class_format} → ${nextClassFormat}`);
+  if (nextCourseName !== existing.course_name) changes.push(`Khóa học: ${existing.course_name} → ${nextCourseName}`);
+  if (Number(nextFinalFee) !== Number(existing.final_fee)) {
+    changes.push(`Học phí: ${Number(existing.final_fee || 0).toLocaleString('vi-VN')}đ → ${Number(nextFinalFee).toLocaleString('vi-VN')}đ`);
+  }
   if (nextDays !== existing.study_days) changes.push(`Ngày học: ${existing.study_days} → ${nextDays}`);
   if (nextTime !== existing.study_time) changes.push(`Ca/Giờ: ${existing.study_time} → ${nextTime}`);
   if (nextRoom !== existing.room) changes.push(`Phòng: ${existing.room || '—'} → ${nextRoom || '—'}`);
@@ -84,14 +192,19 @@ export async function PUT(req, { params }) {
     await logStudentHistory(db, {
       studentId: existing.student_id,
       enrollmentId: enrId,
-      changeType: nextDays !== existing.study_days || nextTime !== existing.study_time ? 'Đổi ca/ngày' : 'Cập nhật khóa học',
-      title: `Cập nhật ${existing.course_name}`,
+      changeType:
+        nextCurriculum !== (existing.curriculum_name || '')
+          ? 'Đổi giáo trình'
+          : nextDays !== existing.study_days || nextTime !== existing.study_time
+          ? 'Đổi ca/ngày'
+          : 'Cập nhật khóa học',
+      title: `Cập nhật ${nextCourseName}`,
       detail: changes.join(' • '),
       changedBy: auth.user.full_name,
     });
   }
 
-  return Response.json({ enrollment: updated });
+  return Response.json({ enrollment: updated, resolved: resolvedPiano, invoiceSync });
 }
 
 export async function DELETE(req, { params }) {

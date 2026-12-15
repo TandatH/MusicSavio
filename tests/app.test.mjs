@@ -17,6 +17,8 @@ import {
   closeDb,
   computeTeacherPayroll,
   enrichCheckinsWithShiftStatus,
+  ensurePianoCatalogSynced,
+  ensureResolvedPianoCourse,
   getEffectiveDept,
   getEnrichedStudentsForUser,
   getParentPortalData,
@@ -24,9 +26,11 @@ import {
   importStudentsFromExcelBuffer,
   logStudentHistory,
   nextCode,
+  syncEnrollmentInvoice,
   teacherOwnsEnrollment,
   teacherTeachesStudent,
 } from '../src/lib/center-service.mjs';
+import { OFFICIAL_PIANO_COURSES, resolvePianoCourse } from '../lib/piano-curriculum.mjs';
 import { applyStudentFiltersAndSort, extractStudentFilterOptions } from '../src/lib/student-view.mjs';
 import {
   filterActiveIntakes,
@@ -777,4 +781,132 @@ test('PostgreSQL adapter converts ? placeholders safely without touching string 
     convertPlaceholdersToPg("INSERT INTO settings (key, value) VALUES (?, 'it''s ok?') ON CONFLICT (key) DO UPDATE SET value = ?"),
     "INSERT INTO settings (key, value) VALUES ($1, 'it''s ok?') ON CONFLICT (key) DO UPDATE SET value = $2"
   );
+});
+
+test('Piano & LCM 3-variable auto-pricing rules resolve exact courses, prices, and safe level upgrades', () => {
+  assert.equal(OFFICIAL_PIANO_COURSES.length, 43);
+
+  // SC1 & SC2
+  const r1 = resolvePianoCourse({ curriculumName: 'HP 1A', classFormat: 'Nhóm', sessionsCount: 24 });
+  assert.equal(r1.level, 'SC1');
+  assert.equal(r1.courseName, 'SC1 & SC2_N_24b');
+  assert.equal(r1.tuitionFee, 3500000);
+
+  // Alias support: Adventures Level 2B -> Adv 2B (SC3 -> SC3 & CB1)
+  const r2 = resolvePianoCourse({ curriculumName: 'Adventures Level 2B', classFormat: '2HV', sessionsCount: 12 });
+  assert.equal(r2.curriculumName, 'Adv 2B');
+  assert.equal(r2.level, 'SC3');
+  assert.equal(r2.courseName, 'SC3 & CB1_2HV_12b');
+  assert.equal(r2.tuitionFee, 3240000);
+
+  // Upgrading from TC3 Nhóm (24b) -> Classic (NC) has no Nhóm class -> auto-adjusts to 2HV (12b)
+  const rUpgradeNc = resolvePianoCourse({ curriculumName: 'Classic', classFormat: 'Nhóm', sessionsCount: 24 });
+  assert.equal(rUpgradeNc.level, 'NC');
+  assert.equal(rUpgradeNc.formatAutoAdjusted, true);
+  assert.equal(rUpgradeNc.classFormat, '2HV');
+  assert.equal(rUpgradeNc.sessionsCount, 12);
+  assert.equal(rUpgradeNc.courseName, 'NC_2HV_12b');
+  assert.equal(rUpgradeNc.tuitionFee, 3840000);
+
+  // NC Cá nhân 45'
+  const rNc45 = resolvePianoCourse({ curriculumName: 'Sonatinas 4', classFormat: "Cá nhân 45'", sessionsCount: 12 });
+  assert.equal(rNc45.courseName, 'NC_CN 45_12b');
+  assert.equal(rNc45.tuitionFee, 5040000);
+
+  // LCM Grade 3 Nhóm -> LCM 3_N (57b, 12,180,000đ)
+  const rLcm3 = resolvePianoCourse({ curriculumName: 'LCM Grade 3', classFormat: 'Nhóm', sessionsCount: 57 });
+  assert.equal(rLcm3.level, 'LCM 3');
+  assert.equal(rLcm3.courseName, 'LCM 3_N');
+  assert.equal(rLcm3.tuitionFee, 12180000);
+
+  // Upgrading LCM Grade 6 Nhóm -> LCM Grade 7 (no Nhóm in Grade 7-8) -> auto-adjusts to 2HV (30b, 12,720,000đ)
+  const rLcm7Upgrade = resolvePianoCourse({ curriculumName: 'LCM Grade 7', classFormat: 'Nhóm', sessionsCount: 57 });
+  assert.equal(rLcm7Upgrade.formatAutoAdjusted, true);
+  assert.equal(rLcm7Upgrade.classFormat, '2HV');
+  assert.equal(rLcm7Upgrade.courseName, 'LCM 7_2HV');
+  assert.equal(rLcm7Upgrade.tuitionFee, 12720000);
+
+  // LCM Grade 8 Cá nhân 45' -> LCM 7,8_CN 45 (15,500,000đ)
+  const rLcm8Cn45 = resolvePianoCourse({ curriculumName: 'LCM Grade 8', classFormat: "Cá nhân 45'", sessionsCount: 30 });
+  assert.equal(rLcm8Cn45.courseName, 'LCM 7,8_CN 45');
+  assert.equal(rLcm8Cn45.tuitionFee, 15500000);
+});
+
+test('Piano catalog sync, curriculum upgrade, invoice sync, and Parent Portal reflection work end-to-end', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-piano-sync-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const prevEnv = process.env.CENTER_DB_PATH;
+  process.env.CENTER_DB_PATH = dbPath;
+  closeDb();
+  const db = initDatabase(dbPath);
+  try {
+    // Force sync check ensures all 43 official Piano & LCM courses exist
+    await ensurePianoCatalogSynced(db, { force: true });
+    const officialNames = OFFICIAL_PIANO_COURSES.map((c) => c.name);
+    const dbNames = new Set(db.prepare('SELECT name FROM courses WHERE active = 1').all().map((r) => r.name));
+    for (const nm of officialNames) {
+      assert.ok(dbNames.has(nm), `Missing official course: ${nm}`);
+    }
+
+    // Create a student enrollment at Adv 2A (SC2, Nhóm, 24b -> SC1 & SC2_N_24b, 3,500,000đ)
+    const st = db.prepare("SELECT id, portal_token FROM students WHERE code = 'HV002'").get();
+    const res1 = await ensureResolvedPianoCourse(db, { curriculumName: 'Adv 2A', classFormat: 'Nhóm', sessionsCount: 24 });
+    assert.equal(res1.courseName, 'SC1 & SC2_N_24b');
+    assert.ok(res1.courseId);
+
+    const enrId = Number(
+      db.prepare(
+        `INSERT INTO enrollments (
+          student_id, course_id, teacher_id, branch_id, department, subject, class_format, level,
+          curriculum_name, course_name, is_custom_sessions, total_sessions, remaining_sessions,
+          fee_per_session, tuition_fee, discount_amount, final_fee, study_days, study_time, room, start_date, expected_end_date
+        ) VALUES (?, ?, 1, 1, 'Âm nhạc', 'Piano', ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, '2,4', '17:00-18:00', 'Phòng 1', '2026-12-01', '2027-02-25')`
+      ).run(
+        st.id, res1.courseId, res1.classFormat, res1.level, res1.curriculumName, res1.courseName,
+        res1.sessionsCount, res1.sessionsCount, res1.feePerSession, res1.tuitionFee, res1.tuitionFee
+      ).lastInsertRowid
+    );
+    db.prepare(
+      `INSERT INTO invoices (invoice_no, student_id, enrollment_id, title, items_json, total_amount, paid_amount, due_date, status)
+       VALUES ('HP-2026-999', ?, ?, ?, ?, ?, 1000000, '2026-12-01', 'Thu một phần')`
+    ).run(st.id, enrId, `Học phí ${res1.courseName}`, JSON.stringify([{ name: res1.courseName, qty: 1, price: res1.tuitionFee }]), res1.tuitionFee);
+
+    // Upgrade curriculum Adv 2A -> Adv 2B (SC3 -> SC3 & CB1_N_24b, 3,650,000đ)
+    const res2 = await ensureResolvedPianoCourse(db, { curriculumName: 'Adv 2B', classFormat: 'Nhóm', sessionsCount: 24 });
+    assert.equal(res2.level, 'SC3');
+    assert.equal(res2.courseName, 'SC3 & CB1_N_24b');
+    assert.equal(res2.tuitionFee, 3650000);
+
+    db.prepare(
+      `UPDATE enrollments SET course_id = ?, course_name = ?, level = ?, curriculum_name = ?, fee_per_session = ?, tuition_fee = ?, final_fee = ? WHERE id = ?`
+    ).run(res2.courseId, res2.courseName, res2.level, res2.curriculumName, res2.feePerSession, res2.tuitionFee, res2.tuitionFee, enrId);
+    db.prepare(
+      `INSERT INTO curriculum_history (student_id, enrollment_id, curriculum_name, level, changed_date, note) VALUES (?, ?, ?, ?, '2026-12-15', 'Nâng khóa test')`
+    ).run(st.id, enrId, res2.curriculumName, res2.level);
+
+    const updatedEnr = db.prepare('SELECT * FROM enrollments WHERE id = ?').get(enrId);
+    const invSync = await syncEnrollmentInvoice(db, updatedEnr, { reason: 'Đổi giáo trình → Adv 2B' });
+    assert.equal(invSync.updated, true);
+    assert.equal(invSync.totalAmount, 3650000);
+    assert.equal(invSync.balance, 2650000);
+    assert.equal(invSync.status, 'Thu một phần');
+
+    // Verify Parent Portal immediately reflects upgraded course, curriculum history & updated invoice balance
+    const portal = await getParentPortalData(st.portal_token);
+    const portalEnr = portal.enrollments.find((e) => e.id === enrId);
+    assert.equal(portalEnr.course_name, 'SC3 & CB1_N_24b');
+    assert.equal(portalEnr.curriculum_name, 'Adv 2B');
+    assert.equal(portalEnr.final_fee, 3650000);
+    assert.ok(portal.curriculumHistory.some((h) => h.curriculum_name === 'Adv 2B' && h.level === 'SC3'));
+    const portalInv = portal.invoices.find((i) => i.invoice_no === 'HP-2026-999');
+    assert.equal(portalInv.title, 'Học phí SC3 & CB1_N_24b');
+    assert.equal(portalInv.total_amount, 3650000);
+    assert.equal(portalInv.balance, 2650000);
+  } finally {
+    closeDb();
+    db.close();
+    if (prevEnv === undefined) delete process.env.CENTER_DB_PATH;
+    else process.env.CENTER_DB_PATH = prevEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

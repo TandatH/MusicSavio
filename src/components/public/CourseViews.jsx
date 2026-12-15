@@ -19,7 +19,13 @@ export function DivisionCoursesCatalogView({ division, centerInfo, courses = [] 
     () =>
       courses.filter((c) => {
         if (subject !== 'all' && c.subject !== subject) return false;
-        if (format !== 'all' && c.class_format !== format) return false;
+        if (format !== 'all') {
+          if (format === 'Cá nhân') {
+            if (!String(c.class_format || '').startsWith('Cá nhân')) return false;
+          } else if (c.class_format !== format) {
+            return false;
+          }
+        }
         return true;
       }),
     [courses, subject, format]
@@ -72,9 +78,11 @@ export function DivisionCoursesCatalogView({ division, centerInfo, courses = [] 
                 onChange={(e) => setFormat(e.target.value)}
               >
                 <option value="all">Tất cả hình thức</option>
+                <option value="Nhóm">Nhóm nhỏ (N)</option>
                 <option value="Cá nhân">Cá nhân (1-1)</option>
-                <option value="2HV">2 học viên</option>
-                <option value="Nhóm">Nhóm nhỏ</option>
+                <option value="Cá nhân 30'">Cá nhân 30'</option>
+                <option value="Cá nhân 45'">Cá nhân 45'</option>
+                <option value="2HV">2 học viên (2HV)</option>
               </select>
             </div>
           </div>

@@ -1,15 +1,16 @@
-import { getDb, getEffectiveDept, requireApiUser } from '../../../lib/center-service.mjs';
+import { ensurePianoCatalogSynced, getDb, getEffectiveDept, requireApiUser } from '../../../lib/center-service.mjs';
 
 export async function GET(req) {
   const auth = await requireApiUser(req);
   if (auth.error) return auth.error;
   const db = await getDb();
+  await ensurePianoCatalogSynced(db);
   const { searchParams } = new URL(req.url);
   const forcedDept = getEffectiveDept(auth.user);
   const dept = forcedDept || searchParams.get('department') || '';
   const courses = dept
-    ? (await db.all('SELECT * FROM courses WHERE department = ? ORDER BY subject, name', dept))
-    : (await db.all('SELECT * FROM courses ORDER BY department, subject, name'));
+    ? (await db.all('SELECT * FROM courses WHERE active = 1 AND department = ? ORDER BY subject, name', dept))
+    : (await db.all('SELECT * FROM courses WHERE active = 1 ORDER BY department, subject, name'));
   return Response.json({ courses, activeScope: forcedDept || 'all' });
 }
 

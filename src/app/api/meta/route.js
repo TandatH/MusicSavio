@@ -1,9 +1,10 @@
-import { PERMISSION_CATALOG, ROLE_PERMISSIONS, SUPPORTED_BANKS, getDb, getEffectiveDept, getSettingsMap, requireApiUser } from '../../../lib/center-service.mjs';
+import { PERMISSION_CATALOG, PIANO_CURRICULUMS, ROLE_PERMISSIONS, SUPPORTED_BANKS, ensurePianoCatalogSynced, getDb, getEffectiveDept, getSettingsMap, requireApiUser } from '../../../lib/center-service.mjs';
 
 export async function GET(req) {
   const auth = await requireApiUser(req);
   if (auth.error) return auth.error;
   const db = await getDb();
+  await ensurePianoCatalogSynced(db);
   const forcedDept = getEffectiveDept(auth.user);
 
   const isTeacher = auth.user.role === 'teacher';
@@ -42,6 +43,7 @@ export async function GET(req) {
     teachers,
     courses,
     curriculums,
+    pianoCurriculums: isTeacher ? [] : PIANO_CURRICULUMS,
     settings,
     activeScope: forcedDept || 'all',
     supportedBanks: isTeacher ? [] : SUPPORTED_BANKS,

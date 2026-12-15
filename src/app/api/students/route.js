@@ -2,10 +2,12 @@ import {
   calculateCourseSchedule,
   checkCandidateConflicts,
   currentYear,
+  ensureResolvedPianoCourse,
   generatePortalToken,
   getDb,
   getEffectiveDept,
   getEnrichedStudentsForUser,
+  isIndividualClassFormat,
   logStudentHistory,
   nextCode,
   requireApiUser,
@@ -66,11 +68,29 @@ export async function POST(req) {
   const enr = body.initial_enrollment && typeof body.initial_enrollment === 'object' ? body.initial_enrollment : null;
   let enrPlan = null;
   if (enr) {
-    const course = enr.course_id ? await db.get('SELECT * FROM courses WHERE id = ?', Number(enr.course_id)) : null;
-    const totalSessions = Math.max(1, Number(enr.total_sessions) || (course ? course.sessions_count : 12));
+    const rawCurriculum = String(enr.curriculum_name || '').trim();
+    const resolvedPiano =
+      rawCurriculum && enr.auto_resolve_course !== false
+        ? await ensureResolvedPianoCourse(db, {
+            curriculumName: rawCurriculum,
+            classFormat: enr.class_format || '',
+            sessionsCount: Number(enr.total_sessions) || 0,
+            fallbackLevel: enr.level || '',
+          })
+        : null;
+
+    const effectiveCourseId = enr.course_id ? Number(enr.course_id) : resolvedPiano?.courseId || null;
+    const course = effectiveCourseId ? await db.get('SELECT * FROM courses WHERE id = ?', effectiveCourseId) : null;
+    const totalSessions = Math.max(
+      1,
+      Number(enr.total_sessions) || resolvedPiano?.sessionsCount || (course ? course.sessions_count : 12)
+    );
     let feePerSession = Number(enr.fee_per_session) || 0;
     let tuitionFee = Number(enr.tuition_fee) || 0;
-    if (!tuitionFee && feePerSession > 0) {
+    if (!tuitionFee && resolvedPiano) {
+      tuitionFee = resolvedPiano.tuitionFee;
+      feePerSession = resolvedPiano.feePerSession;
+    } else if (!tuitionFee && feePerSession > 0) {
       tuitionFee = feePerSession * totalSessions;
     } else if (!tuitionFee && course) {
       tuitionFee = course.price;
@@ -85,13 +105,14 @@ export async function POST(req) {
     const studyTime = enr.study_time || '17:00-17:45';
     const room = String(enr.room || '').trim();
     const teacherId = enr.teacher_id ? Number(enr.teacher_id) : null;
-    const classFormat = enr.class_format || (course ? course.class_format : 'Cá nhân');
-    const subject = enr.subject || (course ? course.subject : 'Piano');
-    const level = enr.level || (course ? course.level : '');
+    const classFormat = resolvedPiano?.classFormat || enr.class_format || (course ? course.class_format : "Cá nhân 30'");
+    const subject = resolvedPiano?.subject || enr.subject || (course ? course.subject : 'Piano');
+    const level = resolvedPiano?.level || enr.level || (course ? course.level : '');
     const courseName =
       String(enr.course_name || '').trim() ||
+      resolvedPiano?.courseName ||
       (course ? course.name : `${subject} ${classFormat} ${totalSessions}b`);
-    const curriculumName = String(enr.curriculum_name || '').trim();
+    const curriculumName = resolvedPiano?.curriculumName || rawCurriculum;
     const curriculumChangedDate = enr.curriculum_changed_date || startDate;
 
     const conflicts = await checkCandidateConflicts({
@@ -101,7 +122,7 @@ export async function POST(req) {
       study_time: studyTime,
     });
     const hardConflict = conflicts.find(
-      (c) => (c.sameTeacher || c.sameRoom) && (classFormat === 'Cá nhân' || c.class_format === 'Cá nhân')
+      (c) => (c.sameTeacher || c.sameRoom) && (isIndividualClassFormat(classFormat) || isIndividualClassFormat(c.class_format))
     );
     if (hardConflict && !enr.force_conflict) {
       return Response.json(

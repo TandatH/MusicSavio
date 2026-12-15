@@ -170,7 +170,16 @@ function CourseFormModal({ course, onClose, onSaved }) {
       <form onSubmit={submit} className="form-grid">
         <div className="field field-full"><label>Tên khóa học *</label><input className="input" required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></div>
         <div className="field"><label>Bộ môn</label><input className="input" value={form.subject} onChange={(e) => setForm({ ...form, subject: e.target.value })} placeholder="Piano, Guitar, Trống, Thanh nhạc, Violin" /></div>
-        <div className="field"><label>Hình thức</label><select className="select" value={form.class_format} onChange={(e) => setForm({ ...form, class_format: e.target.value })}><option value="Cá nhân">Cá nhân</option><option value="2HV">2HV</option><option value="Nhóm">Nhóm</option></select></div>
+        <div className="field">
+          <label>Hình thức</label>
+          <select className="select" value={form.class_format} onChange={(e) => setForm({ ...form, class_format: e.target.value })}>
+            <option value="Nhóm">Nhóm (N)</option>
+            <option value="Cá nhân 30'">Cá nhân 30' (CN 30')</option>
+            <option value="Cá nhân 45'">Cá nhân 45' (CN 45')</option>
+            <option value="2HV">2HV/60' (2HV)</option>
+            <option value="Cá nhân">Cá nhân (chung)</option>
+          </select>
+        </div>
         <div className="field"><label>Trình độ</label><input className="input" value={form.level} onChange={(e) => setForm({ ...form, level: e.target.value })} /></div>
         <div className="field"><label>Số buổi</label><input className="input" type="number" min="1" value={form.sessions_count} onChange={(e) => setForm({ ...form, sessions_count: Number(e.target.value) })} /></div>
         <div className="field"><label>Học phí (đ)</label><input className="input" type="number" step="1000" value={form.price} onChange={(e) => setForm({ ...form, price: Number(e.target.value) })} /></div>

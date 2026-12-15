@@ -6,7 +6,15 @@ import Link from 'next/link';
 import { ArrowLeft, Award, BookOpen, CalendarClock, Edit3, History, Link2, Plus, RefreshCw, Save, Sparkles, Trash2 } from 'lucide-react';
 import { AppShell, apiJson, useApp } from '../../../components/AppShell';
 import { AttendanceBadge, DeptBadge, InvoiceBadge, ModalDialog } from '../../../components/UiPrimitives';
-import { EditEnrollmentModal, EnrollmentModal, ReceiptModal, copyToClipboard } from '../../../components/CenterModals';
+import { EditEnrollmentModal, EnrollmentModal, ReceiptModal, copyToClipboard, getFormatLabel, renderCurriculumOptions } from '../../../components/CenterModals';
+import {
+  CLASS_FORMATS,
+  findCurriculumInfo,
+  getAllowedFormatsForCurriculum,
+  getAllowedSessionsForSelection,
+  normalizeClassFormat,
+  resolvePianoCourse,
+} from '../../../../lib/piano-curriculum.mjs';
 import { PrintPageButton } from '../../../components/PrintButton';
 import { formatDateVN, formatMoney, formatStudyDays, todayISO } from '../../../lib/format';
 
@@ -538,34 +546,239 @@ function StudentHistoryModal({ open, enrollments, studentId, onClose, onSaved })
 }
 
 function CurriculumChangeModal({ enrollment, studentId, onClose, onSaved }) {
-  const { toast } = useApp();
+  const { meta, toast } = useApp();
   const [name, setName] = useState('');
+  const [customMode, setCustomMode] = useState(false);
   const [level, setLevel] = useState('');
+  const [classFormat, setClassFormat] = useState('Nhóm');
+  const [totalSessions, setTotalSessions] = useState(12);
   const [date, setDate] = useState(todayISO());
   const [note, setNote] = useState('');
+  const [autoUpgrade, setAutoUpgrade] = useState(true);
+  const [syncInvoice, setSyncInvoice] = useState(true);
+
+  useEffect(() => {
+    if (!enrollment) return;
+    const matched = findCurriculumInfo(enrollment.curriculum_name || '');
+    const initFormat = normalizeClassFormat(enrollment.class_format || 'Nhóm', enrollment.level || '');
+    setName(matched ? matched.name : (enrollment.curriculum_name || 'HP 1A'));
+    setCustomMode(Boolean(enrollment.curriculum_name && !matched));
+    setLevel(matched ? matched.level : (enrollment.level || ''));
+    setClassFormat(initFormat);
+    setTotalSessions(enrollment.total_sessions || 12);
+    setDate(todayISO());
+    setNote('');
+    setAutoUpgrade(true);
+    setSyncInvoice(true);
+  }, [enrollment]);
 
   if (!enrollment) return null;
+
+  const matchedCurr = !customMode ? findCurriculumInfo(name) : null;
+  const allowedFormats = matchedCurr
+    ? getAllowedFormatsForCurriculum(matchedCurr.name)
+    : CLASS_FORMATS.map((f) => f.value);
+  const allowedSessions = matchedCurr
+    ? getAllowedSessionsForSelection(matchedCurr.name, classFormat)
+    : [8, 12, 24, 30, 57];
+
+  const resolved = matchedCurr
+    ? resolvePianoCourse({
+        curriculumName: matchedCurr.name,
+        classFormat,
+        sessionsCount: Number(totalSessions),
+        dbCourses: meta?.courses || [],
+      })
+    : null;
+
+  const discount = Number(enrollment.discount_amount || 0);
+  const nextFinalFee = resolved ? Math.max(0, resolved.tuitionFee - discount) : null;
+  const oldFinalFee = Number(enrollment.final_fee || 0);
+  const diff = nextFinalFee !== null ? nextFinalFee - oldFinalFee : 0;
+
+  const handleSelectCurriculum = (val) => {
+    if (val === '__custom__') {
+      setCustomMode(true);
+      setName('');
+      return;
+    }
+    setCustomMode(false);
+    setName(val);
+    const nextRes = resolvePianoCourse({
+      curriculumName: val,
+      classFormat,
+      sessionsCount: Number(totalSessions),
+      dbCourses: meta?.courses || [],
+    });
+    if (nextRes) {
+      setLevel(nextRes.level);
+      setClassFormat(nextRes.classFormat);
+      setTotalSessions(nextRes.sessionsCount);
+    }
+  };
+
+  const handleSelectFormat = (fmt) => {
+    setClassFormat(fmt);
+    if (matchedCurr) {
+      const nextRes = resolvePianoCourse({
+        curriculumName: matchedCurr.name,
+        classFormat: fmt,
+        sessionsCount: Number(totalSessions),
+        dbCourses: meta?.courses || [],
+      });
+      if (nextRes) setTotalSessions(nextRes.sessionsCount);
+    }
+  };
+
   const submit = async (e) => {
     e.preventDefault();
     try {
-      await apiJson(`/api/students/${studentId}/curriculum-change`, {
+      const res = await apiJson(`/api/students/${studentId}/curriculum-change`, {
         method: 'POST',
-        body: { enrollment_id: enrollment.id, curriculum_name: name, level, changed_date: date, note },
+        body: {
+          enrollment_id: enrollment.id,
+          curriculum_name: resolved ? resolved.curriculumName : name,
+          level: resolved ? resolved.level : level,
+          class_format: resolved ? resolved.classFormat : classFormat,
+          total_sessions: resolved ? resolved.sessionsCount : Number(totalSessions),
+          changed_date: date,
+          note,
+          auto_upgrade_course: autoUpgrade && Boolean(resolved),
+          sync_invoice: syncInvoice,
+        },
       });
-      toast('Đã cập nhật giáo trình', 'success');
+      if (res.resolved && autoUpgrade) {
+        toast(
+          `Đã nâng sang ${res.resolved.curriculumName} → ${res.resolved.courseName} (${formatMoney(res.enrollment?.final_fee ?? nextFinalFee)})${res.invoiceSync?.updated ? ' • Đã đồng bộ HĐ & Phụ huynh' : ' • Đã đồng bộ Phụ huynh'}`,
+          'success'
+        );
+      } else {
+        toast('Đã cập nhật giáo trình & đồng bộ Phụ huynh', 'success');
+      }
       onClose();
       onSaved();
     } catch (err) { toast(err.message, 'error'); }
   };
 
   return (
-    <ModalDialog open={Boolean(enrollment)} title="Cập nhật / Đổi giáo trình" onClose={onClose} maxWidth={520}>
+    <ModalDialog open={Boolean(enrollment)} title="Đổi giáo trình & Tự động nâng khóa" onClose={onClose} maxWidth={640}>
       <form onSubmit={submit} className="form-grid">
-        <div className="field field-full"><label>Tên giáo trình mới *</label><input className="input" required value={name} onChange={(e) => setName(e.target.value)} /></div>
-        <div className="field"><label>Trình độ mới</label><input className="input" value={level} onChange={(e) => setLevel(e.target.value)} /></div>
-        <div className="field"><label>Ngày đổi</label><input className="input" type="date" value={date} onChange={(e) => setDate(e.target.value)} /></div>
-        <div className="field field-full"><label>Ghi chú</label><input className="input" value={note} onChange={(e) => setNote(e.target.value)} /></div>
-        <div className="modal-footer field-full"><button type="submit" className="btn btn-primary">Lưu lịch sử</button></div>
+        <div className="field field-full" style={{ padding: '10px 12px', borderRadius: 10, background: 'var(--bg-subtle)', fontSize: 13 }}>
+          <div style={{ color: 'var(--text-muted)', fontSize: 12, marginBottom: 2 }}>Khóa học hiện tại:</div>
+          <strong>{enrollment.course_name}</strong> • Giáo trình: <strong>{enrollment.curriculum_name || '—'}</strong> ({enrollment.level || '—'}) • {enrollment.class_format} • {enrollment.total_sessions}b • Học phí: <strong>{formatMoney(oldFinalFee)}</strong>
+        </div>
+
+        <div className="field field-full">
+          <label>1. Giáo trình mới *</label>
+          <select
+            className="select"
+            value={customMode ? '__custom__' : (matchedCurr ? matchedCurr.name : '__custom__')}
+            onChange={(e) => handleSelectCurriculum(e.target.value)}
+          >
+            {renderCurriculumOptions()}
+            <option value="__custom__">-- Nhập tên giáo trình khác --</option>
+          </select>
+        </div>
+
+        {customMode && (
+          <>
+            <div className="field">
+              <label>Tên giáo trình mới (nhập tay) *</label>
+              <input className="input" required value={name} onChange={(e) => setName(e.target.value)} placeholder="VD: Guitar Đệm hát nâng cao" />
+            </div>
+            <div className="field">
+              <label>Trình độ mới</label>
+              <input className="input" value={level} onChange={(e) => setLevel(e.target.value)} placeholder="CB2, TC1..." />
+            </div>
+          </>
+        )}
+
+        <div className="field">
+          <label>2. Hình thức lớp</label>
+          <select className="select" value={normalizeClassFormat(classFormat, level)} onChange={(e) => handleSelectFormat(e.target.value)}>
+            {allowedFormats.map((fmt) => (
+              <option key={fmt} value={fmt}>{getFormatLabel(fmt)}</option>
+            ))}
+          </select>
+        </div>
+
+        <div className="field">
+          <label>3. Số buổi</label>
+          {matchedCurr ? (
+            <select
+              className="select"
+              value={allowedSessions.includes(Number(totalSessions)) ? String(totalSessions) : String(allowedSessions[0])}
+              onChange={(e) => setTotalSessions(Number(e.target.value))}
+            >
+              {allowedSessions.map((s) => (
+                <option key={s} value={s}>{s} buổi</option>
+              ))}
+            </select>
+          ) : (
+            <input className="input" type="number" min="1" value={totalSessions} onChange={(e) => setTotalSessions(Number(e.target.value))} />
+          )}
+        </div>
+
+        {resolved && (
+          <div
+            className="field field-full"
+            style={{
+              padding: 12,
+              borderRadius: 10,
+              background: 'var(--primary-soft)',
+              border: '1px solid var(--border-strong)',
+              display: 'grid',
+              gap: 6,
+              fontSize: 13,
+            }}
+          >
+            <div style={{ fontWeight: 700, color: 'var(--primary)', display: 'flex', alignItems: 'center', gap: 6 }}>
+              <Sparkles size={15} /> Tự động nâng khóa &amp; tính học phí mới:
+            </div>
+            <div>
+              • Trình độ: <strong>{enrollment.level || '—'}</strong> → <strong style={{ color: 'var(--primary)' }}>{resolved.level}</strong> ({resolved.pricingGroup})
+            </div>
+            <div>
+              • Khóa học: <strong>{enrollment.course_name}</strong> → <strong style={{ color: 'var(--primary)' }}>{resolved.courseName}</strong> ({resolved.classFormat} • {resolved.sessionsCount} buổi)
+            </div>
+            <div>
+              • Thành tiền: <strong>{formatMoney(oldFinalFee)}</strong> →{' '}
+              <strong style={{ color: 'var(--primary)', fontSize: 14.5 }}>{formatMoney(nextFinalFee)}</strong>
+              {diff !== 0 && (
+                <span className={`badge ${diff > 0 ? 'badge-warning' : 'badge-success'}`} style={{ marginLeft: 8 }}>
+                  {diff > 0 ? `+${formatMoney(diff)}` : formatMoney(diff)}
+                </span>
+              )}
+              <span style={{ color: 'var(--text-muted)', fontSize: 12, marginLeft: 8 }}>
+                ({formatMoney(resolved.feePerSession)}/tiết{discount > 0 ? `, giữ giảm HP ${formatMoney(discount)}` : ''})
+              </span>
+            </div>
+            {(resolved.formatAutoAdjusted || resolved.sessionsAutoAdjusted) && (
+              <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                ℹ️ Đã tự động điều chỉnh sang <strong>{resolved.classFormat} • {resolved.sessionsCount} buổi</strong> cho phù hợp trình độ {resolved.level}.
+              </div>
+            )}
+            <div style={{ display: 'grid', gap: 6, marginTop: 4, paddingTop: 6, borderTop: '1px dashed var(--border-strong)' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5 }}>
+                <input type="checkbox" checked={autoUpgrade} onChange={(e) => setAutoUpgrade(e.target.checked)} />
+                Tự động nâng khóa học, trình độ &amp; học phí theo giáo trình mới (đồng bộ Cổng Phụ huynh)
+              </label>
+              {autoUpgrade && (
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5 }}>
+                  <input type="checkbox" checked={syncInvoice} onChange={(e) => setSyncInvoice(e.target.checked)} />
+                  Tự động cập nhật hóa đơn học phí &amp; mã VietQR liên kết
+                </label>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div className="field"><label>Ngày đổi giáo trình</label><input className="input" type="date" value={date} onChange={(e) => setDate(e.target.value)} /></div>
+        <div className="field"><label>Ghi chú</label><input className="input" value={note} onChange={(e) => setNote(e.target.value)} placeholder="VD: Bé hoàn thành tốt sách cũ, lên sách mới" /></div>
+        <div className="modal-footer field-full">
+          <button type="button" className="btn" onClick={onClose}>Hủy</button>
+          <button type="submit" className="btn btn-primary">Lưu &amp; Nâng khóa đồng bộ PH</button>
+        </div>
       </form>
     </ModalDialog>
   );

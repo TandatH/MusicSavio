@@ -1,4 +1,4 @@
-import { getDb, getSettingsMap, todayISO } from './center-service.mjs';
+import { ensurePianoCatalogSynced, getDb, getSettingsMap, todayISO } from './center-service.mjs';
 import {
   deptToDivision,
   filterActiveIntakes,
@@ -70,6 +70,7 @@ function hydrateCourse(row) {
 
 export async function getPublicCourses(divisionId = null, { featuredOnly = false } = {}) {
   const db = await getDb();
+  await ensurePianoCatalogSynced(db);
   const rows = await db.all('SELECT * FROM courses ORDER BY featured DESC, id ASC');
   const hydrated = rows.map(hydrateCourse);
   const filtered = filterPublicCourses(hydrated, divisionId);

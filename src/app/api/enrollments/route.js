@@ -1,4 +1,4 @@
-import { calculateCourseSchedule, checkCandidateConflicts, currentYear, getDb, getEffectiveDept, getTeacherScopeId, logStudentHistory, nextCode, requireApiUser, todayISO } from '../../../lib/center-service.mjs';
+import { calculateCourseSchedule, checkCandidateConflicts, currentYear, ensureResolvedPianoCourse, getDb, getEffectiveDept, getTeacherScopeId, isIndividualClassFormat, logStudentHistory, nextCode, requireApiUser, todayISO } from '../../../lib/center-service.mjs';
 
 export async function GET(req) {
   const auth = await requireApiUser(req);
@@ -61,17 +61,37 @@ export async function POST(req) {
   const studentExists = await db.get('SELECT id FROM students WHERE id = ?', studentId);
   if (!studentExists) return Response.json({ error: 'Không tìm thấy hồ sơ học viên' }, { status: 404 });
 
-  const course = body.course_id ? await db.get('SELECT * FROM courses WHERE id = ?', Number(body.course_id)) : null;
+  const rawCurriculum = String(body.curriculum_name || '').trim();
   const isCustom = body.is_custom_sessions ? 1 : 0;
-  const totalSessions = Math.max(1, Number(body.total_sessions) || (course ? course.sessions_count : 12));
+  const resolvedPiano =
+    rawCurriculum && body.auto_resolve_course !== false
+      ? await ensureResolvedPianoCourse(db, {
+          curriculumName: rawCurriculum,
+          classFormat: body.class_format || '',
+          sessionsCount: Number(body.total_sessions) || 0,
+          fallbackLevel: body.level || '',
+        })
+      : null;
+
+  const effectiveCourseId = body.course_id ? Number(body.course_id) : resolvedPiano?.courseId || null;
+  const course = effectiveCourseId ? await db.get('SELECT * FROM courses WHERE id = ?', effectiveCourseId) : null;
+  const totalSessions = Math.max(
+    1,
+    Number(body.total_sessions) || resolvedPiano?.sessionsCount || (course ? course.sessions_count : 12)
+  );
 
   let feePerSession = Number(body.fee_per_session) || 0;
   let tuitionFee = Number(body.tuition_fee) || 0;
-  if (course && !isCustom && !tuitionFee) {
+  if (resolvedPiano && !isCustom && !tuitionFee) {
+    tuitionFee = resolvedPiano.tuitionFee;
+    feePerSession = resolvedPiano.feePerSession;
+  } else if (course && !isCustom && !tuitionFee) {
     tuitionFee = course.price;
     feePerSession = Math.round(course.price / Math.max(1, course.sessions_count));
   } else if (isCustom) {
-    if (!feePerSession && course) {
+    if (!feePerSession && resolvedPiano) {
+      feePerSession = resolvedPiano.feePerSession;
+    } else if (!feePerSession && course) {
       feePerSession = Math.round(course.price / Math.max(1, course.sessions_count));
     }
     tuitionFee = feePerSession * totalSessions;
@@ -89,7 +109,7 @@ export async function POST(req) {
   if (teacherId && !(await db.get('SELECT id FROM teachers WHERE id = ?', teacherId))) {
     return Response.json({ error: 'Không tìm thấy giáo viên đã chọn' }, { status: 400 });
   }
-  const classFormat = body.class_format || (course ? course.class_format : 'Cá nhân');
+  const classFormat = resolvedPiano?.classFormat || body.class_format || (course ? course.class_format : "Cá nhân 30'");
   const branchId = body.branch_id ? Number(body.branch_id) : 1;
 
   const conflicts = await checkCandidateConflicts({
@@ -110,7 +130,7 @@ export async function POST(req) {
     );
   }
   const hardConflict = conflicts.find(
-    (c) => (c.sameTeacher || c.sameRoom) && (classFormat === 'Cá nhân' || c.class_format === 'Cá nhân')
+    (c) => (c.sameTeacher || c.sameRoom) && (isIndividualClassFormat(classFormat) || isIndividualClassFormat(c.class_format))
   );
   if (hardConflict && !body.force_conflict) {
     return Response.json(
@@ -133,8 +153,13 @@ export async function POST(req) {
     excusedCount: 0,
   });
 
-  const courseName = body.course_name || (course ? course.name : `${body.subject || 'Piano'} (${totalSessions} buổi)`);
-  const curriculumName = body.curriculum_name || '';
+  const resolvedSubject = resolvedPiano?.subject || body.subject || (course ? course.subject : 'Piano');
+  const resolvedLevel = resolvedPiano?.level || body.level || (course ? course.level : '');
+  const courseName =
+    body.course_name ||
+    resolvedPiano?.courseName ||
+    (course ? course.name : `${resolvedSubject} (${totalSessions} buổi)`);
+  const curriculumName = resolvedPiano?.curriculumName || rawCurriculum;
 
   const enrollmentId = await db.transaction(async (tx) => {
     const info = await tx.run(
@@ -149,9 +174,9 @@ export async function POST(req) {
       teacherId,
       branchId,
       body.department || (course ? course.department : 'Âm nhạc'),
-      body.subject || (course ? course.subject : 'Piano'),
+      resolvedSubject,
       classFormat,
-      body.level || (course ? course.level : ''),
+      resolvedLevel,
       curriculumName,
       courseName,
       isCustom,
@@ -183,7 +208,7 @@ export async function POST(req) {
         studentId,
         newEnrId,
         curriculumName,
-        body.level || (course ? course.level : ''),
+        resolvedLevel,
         startDate,
         'Đăng ký khóa học'
       );

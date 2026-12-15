@@ -25,10 +25,22 @@ import {
 } from '../../lib/schedule.mjs';
 import { SUPPORTED_BANKS, buildVietQrPayload } from '../../lib/vietqr.mjs';
 import { calculateDistanceMeters, evaluateCheckinGps } from '../../lib/geo.mjs';
+import { slugifyVN } from '../../lib/validation.mjs';
+import {
+  LEGACY_TO_OFFICIAL_COURSE_MAP,
+  OFFICIAL_PIANO_COURSES,
+  PIANO_CATALOG_VERSION,
+  PIANO_CURRICULUMS,
+  isIndividualClassFormat,
+  resolvePianoCourse,
+} from '../../lib/piano-curriculum.mjs';
 import { applyStudentFiltersAndSort, getPrimaryEnrollment } from './student-view.mjs';
 
 export {
+  OFFICIAL_PIANO_COURSES,
   PERMISSION_CATALOG,
+  PIANO_CATALOG_VERSION,
+  PIANO_CURRICULUMS,
   ROLE_PERMISSIONS,
   SUPPORTED_BANKS,
   asAsyncDb,
@@ -40,9 +52,11 @@ export {
   generatePortalToken,
   generateQrSvg,
   hashPassword,
+  isIndividualClassFormat,
   recalculateAllActiveEnrollments,
   recalculateEnrollment,
   resolveEffectivePermissions,
+  resolvePianoCourse,
   verifyPassword,
 };
 
@@ -69,6 +83,240 @@ export async function getSettingsMap(dbHandle = null) {
   const map = {};
   for (const r of rows) map[r.key] = r.value;
   return map;
+}
+
+export async function ensurePianoCatalogSynced(dbHandle = null, { force = false } = {}) {
+  const db = dbHandle ? asAsyncDb(dbHandle) : await getDb();
+  if (!force) {
+    const verRow = await db.get("SELECT value FROM settings WHERE key = 'piano_catalog_version'");
+    if (verRow?.value === PIANO_CATALOG_VERSION) return { synced: false, updated: 0, inserted: 0 };
+  }
+
+  const existingCourses = await db.all('SELECT * FROM courses ORDER BY id ASC');
+  const byNormName = new Map();
+  const usedSlugs = new Set();
+  for (const c of existingCourses) {
+    byNormName.set(String(c.name || '').replace(/\s+/g, ' ').trim().toLowerCase(), c);
+    if (c.slug) usedSlugs.add(c.slug);
+  }
+
+  // Reverse map officialName -> legacyNames
+  const legacyByOfficial = new Map();
+  for (const [legacyName, officialName] of Object.entries(LEGACY_TO_OFFICIAL_COURSE_MAP)) {
+    const key = officialName.toLowerCase();
+    if (!legacyByOfficial.has(key)) legacyByOfficial.set(key, []);
+    legacyByOfficial.get(key).push(legacyName);
+  }
+
+  let updated = 0;
+  let inserted = 0;
+
+  for (const item of OFFICIAL_PIANO_COURSES) {
+    const normOfficial = item.name.replace(/\s+/g, ' ').trim().toLowerCase();
+    let existing = byNormName.get(normOfficial);
+    if (!existing) {
+      const legacyNames = legacyByOfficial.get(normOfficial) || [];
+      for (const leg of legacyNames) {
+        const hit = byNormName.get(leg.replace(/\s+/g, ' ').trim().toLowerCase());
+        if (hit) {
+          existing = hit;
+          break;
+        }
+      }
+    }
+
+    const desc =
+      item.track === 'lcm'
+        ? `Khóa luyện thi chứng chỉ quốc tế ${item.pricingGroup} (${item.classFormat})`
+        : item.track === 'special'
+        ? 'Khóa học Piano cá nhân chương trình đặc biệt / trẻ trị liệu'
+        : `Khóa học Piano chuẩn lộ trình ${item.pricingGroup} (${item.classFormat} • ${item.sessions} buổi)`;
+
+    if (existing) {
+      await db.run(
+        `UPDATE courses
+         SET name = ?, department = 'Âm nhạc', subject = ?, class_format = ?, level = ?,
+             sessions_count = ?, price = ?, duration_minutes = ?, description = ?,
+             active = 1, show_tuition = ?, featured = ?
+         WHERE id = ?`,
+        item.name,
+        item.subject,
+        item.classFormat,
+        item.pricingGroup,
+        item.sessions,
+        item.price,
+        item.durationMinutes,
+        existing.description || desc,
+        item.showTuition ?? 1,
+        item.featured ? 1 : existing.featured || 0,
+        existing.id
+      );
+      byNormName.set(normOfficial, { ...existing, name: item.name });
+      updated += 1;
+    } else {
+      let baseSlug = slugifyVN(item.name) || 'khoa-hoc-piano';
+      let finalSlug = baseSlug;
+      let suffix = 2;
+      while (usedSlugs.has(finalSlug)) {
+        finalSlug = `${baseSlug}-${suffix}`;
+        suffix += 1;
+      }
+      usedSlugs.add(finalSlug);
+
+      const summary = `Chương trình ${item.subject} hình thức ${item.classFormat} (${item.pricingGroup}) giúp học viên nắm vững nhịp điệu, kỹ thuật và tự tin biểu diễn.`;
+      const audience =
+        item.track === 'lcm'
+          ? `Học viên luyện thi chứng chỉ quốc tế ${item.pricingGroup}`
+          : item.track === 'special'
+          ? 'Chương trình âm nhạc trị liệu kèm 1-1 theo lộ trình riêng'
+          : `Học viên theo lộ trình ${item.pricingGroup} (${item.classFormat})`;
+      const outcomes = JSON.stringify([
+        `Hoàn thiện mục tiêu kỹ thuật và đọc bản nhạc chuẩn trình độ ${item.pricingGroup}`,
+        'Thực hành đúng tư thế tay, giữ nhịp ổn định với metronome',
+        'Tự tin biểu diễn tác phẩm tổng kết cuối khóa',
+      ]);
+      const syllabus = JSON.stringify([
+        'Khởi động kỹ thuật ngón, cảm âm và tiết tấu theo giáo trình',
+        'Phân tích bản nhạc, luyện từng tay và ghép hai tay hoàn chỉnh',
+        'Ráp sắc thái biểu cảm và kiểm tra / biểu diễn cuối khóa',
+      ]);
+      const faq = JSON.stringify([
+        {
+          question: 'Khi đổi lên giáo trình mới học phí được tính như thế nào?',
+          answer: 'Hệ thống tự động nâng trình độ, mã khóa học và mức học phí chuẩn tương ứng với giáo trình mới, đồng bộ ngay trên Cổng Phụ huynh.',
+        },
+      ]);
+
+      await db.run(
+        `INSERT INTO courses (
+          name, department, subject, class_format, level, sessions_count, price, duration_minutes,
+          description, active, slug, summary, audience, outcomes_json, syllabus_json, faq_json,
+          featured, published, show_tuition
+        ) VALUES (?, 'Âm nhạc', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+        item.name,
+        item.subject,
+        item.classFormat,
+        item.pricingGroup,
+        item.sessions,
+        item.price,
+        item.durationMinutes,
+        desc,
+        finalSlug,
+        summary,
+        audience,
+        outcomes,
+        syllabus,
+        faq,
+        item.featured ? 1 : 0,
+        item.showTuition ?? 1
+      );
+      inserted += 1;
+    }
+  }
+
+  // Deactivate discontinued legacy Piano 2HV SC 1&2 course if present (keeps historical enrollment FK intact)
+  const discontinued = byNormName.get('piano 2hv 12b_sc 1&2');
+  if (discontinued) {
+    await db.run('UPDATE courses SET active = 0, published = 0 WHERE id = ?', discontinued.id);
+  }
+
+  await db.run(
+    `INSERT INTO settings (key, value) VALUES ('piano_catalog_version', ?)
+     ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    PIANO_CATALOG_VERSION
+  );
+
+  return { synced: true, updated, inserted };
+}
+
+export async function ensureResolvedPianoCourse(dbHandle, { curriculumName = '', classFormat = '', sessionsCount = 0, fallbackLevel = '' } = {}) {
+  const db = asAsyncDb(dbHandle);
+  await ensurePianoCatalogSynced(db);
+  const dbCourses = await db.all('SELECT * FROM courses WHERE active = 1');
+  const resolved = resolvePianoCourse({
+    curriculumName,
+    classFormat,
+    sessionsCount,
+    fallbackLevel,
+    dbCourses,
+  });
+  if (!resolved) return null;
+
+  if (!resolved.courseId) {
+    const existing = await db.get('SELECT * FROM courses WHERE LOWER(name) = LOWER(?)', resolved.courseName);
+    if (existing) {
+      resolved.courseId = existing.id;
+    } else {
+      const slug = slugifyVN(resolved.courseName) || `khoa-hoc-${Date.now()}`;
+      const info = await db.run(
+        `INSERT INTO courses (name, department, subject, class_format, level, sessions_count, price, duration_minutes, description, active, slug, published, show_tuition)
+         VALUES (?, 'Âm nhạc', ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, 1)`,
+        resolved.courseName,
+        resolved.subject,
+        resolved.classFormat,
+        resolved.pricingGroup,
+        resolved.sessionsCount,
+        resolved.tuitionFee,
+        resolved.durationMinutes,
+        `Khóa học ${resolved.courseName}`,
+        slug
+      );
+      resolved.courseId = Number(info.lastInsertRowid);
+    }
+  }
+  return resolved;
+}
+
+export async function syncEnrollmentInvoice(dbHandle, enrollment, { reason = '' } = {}) {
+  if (!enrollment?.id) return { updated: false };
+  const db = asAsyncDb(dbHandle);
+  const inv = await db.get(
+    'SELECT * FROM invoices WHERE enrollment_id = ? ORDER BY id DESC LIMIT 1',
+    Number(enrollment.id)
+  );
+  if (!inv) return { updated: false };
+
+  const nextTotal = Math.max(0, Number(enrollment.final_fee) || 0);
+  const paid = Math.max(0, Number(inv.paid_amount) || 0);
+  const nextStatus =
+    nextTotal > 0 && paid >= nextTotal
+      ? 'Đã thanh toán'
+      : paid > 0
+      ? 'Thu một phần'
+      : 'Chưa thu';
+
+  const nextTitle = `Học phí ${enrollment.course_name}`;
+  const nextItems = JSON.stringify([{ name: enrollment.course_name, qty: 1, price: nextTotal }]);
+  const baseNote = String(inv.note || '').trim();
+  const nextNote = reason
+    ? baseNote && !baseNote.includes(reason)
+      ? `${baseNote} • ${reason}`
+      : reason
+    : baseNote;
+
+  await db.run(
+    `UPDATE invoices
+     SET title = ?, items_json = ?, total_amount = ?, course_start_date = ?, course_end_date = ?, status = ?, note = ?
+     WHERE id = ?`,
+    nextTitle,
+    nextItems,
+    nextTotal,
+    enrollment.start_date || inv.course_start_date || '',
+    enrollment.expected_end_date || inv.course_end_date || '',
+    nextStatus,
+    nextNote,
+    inv.id
+  );
+
+  return {
+    updated: true,
+    invoiceId: inv.id,
+    invoiceNo: inv.invoice_no,
+    totalAmount: nextTotal,
+    paidAmount: paid,
+    balance: Math.max(0, nextTotal - paid),
+    status: nextStatus,
+  };
 }
 
 export function getEffectiveDept(user) {
@@ -629,9 +877,14 @@ export async function getParentPortalData(token) {
     student.id
   );
 
+  const curriculumHistory = await db.all(
+    'SELECT * FROM curriculum_history WHERE student_id = ? ORDER BY changed_date DESC, id DESC',
+    student.id
+  );
+
   const holidays = await db.all('SELECT * FROM holidays ORDER BY holiday_date ASC');
 
-  return { student, enrollments, attendance, notes, homework, invoices, payments, holidays, settings };
+  return { student, enrollments, curriculumHistory, attendance, notes, homework, invoices, payments, holidays, settings };
 }
 
 export async function buildTemplateWorkbookBuffer() {
@@ -1039,11 +1292,15 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
     const existingCourseKeys = new Set(
       (await db.all('SELECT name FROM courses')).map((c) => String(c.name || '').replace(/\s+/g, ' ').trim().toLowerCase())
     );
+    const legacyKeys = new Set([
+      ...Object.keys(LEGACY_TO_OFFICIAL_COURSE_MAP).map((k) => k.replace(/\s+/g, ' ').trim().toLowerCase()),
+      'piano 2hv 12b_sc 1&2',
+    ]);
     for (const r of khSheet.rows) {
       const name = String(pickCol(r, ['TÊN KHÓA HỌC', 'TÊN KHOÁ HỌC'])).replace(/\s+/g, ' ').trim();
       if (!name) continue;
       const normKey = name.toLowerCase();
-      if (existingCourseKeys.has(normKey)) continue;
+      if (existingCourseKeys.has(normKey) || legacyKeys.has(normKey)) continue;
       const dept = String(pickCol(r, ['PHÂN MÔN']) || (name.toLowerCase().includes('english') || name.toLowerCase().includes('ielts') || name.toLowerCase().includes('cambridge') ? 'Tiếng Anh' : 'Âm nhạc')).trim();
       const subj = String(pickCol(r, ['BỘ MÔN']) || name.split(/\s+/)[0]).trim();
       const fmt = String(pickCol(r, ['HÌNH THỨC']) || (name.includes('2HV') ? '2HV' : name.includes('Nhóm') ? 'Nhóm' : 'Cá nhân')).trim();
@@ -1178,29 +1435,52 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
 
       const subject = String(pickCol(r, ['BỘ MÔN']) || '').trim();
       const courseInput = String(pickCol(r, ['KHÓA HỌC']) || '').trim();
-      if (subject || courseInput) {
-        const matchedCourse = courses.find((c) => c.name.toLowerCase() === courseInput.toLowerCase());
+      const rawCurriculumInput = String(pickCol(r, ['GIÁO TRÌNH']) || '').trim();
+      if (subject || courseInput || rawCurriculumInput) {
+        const mappedCourseName = LEGACY_TO_OFFICIAL_COURSE_MAP[courseInput] || courseInput;
+        let matchedCourse = courses.find(
+          (c) => c.name.toLowerCase() === mappedCourseName.toLowerCase() || c.name.toLowerCase() === courseInput.toLowerCase()
+        );
+        const rawFmt = String(pickCol(r, ['HÌNH THỨC']) || matchedCourse?.class_format || '').trim();
+        const rawSess = Number(pickCol(r, ['SỐ BUỔI'])) || matchedCourse?.sessions_count || 0;
+        const rawLvl = String(pickCol(r, ['TRÌNH ĐỘ']) || matchedCourse?.level || '').trim();
+        const autoPiano =
+          rawCurriculumInput && (!courseInput || courseInput === 'Theo sheet')
+            ? resolvePianoCourse({
+                curriculumName: rawCurriculumInput,
+                classFormat: rawFmt,
+                sessionsCount: rawSess,
+                fallbackLevel: rawLvl,
+                dbCourses: courses,
+              })
+            : null;
+        if (!matchedCourse && autoPiano?.courseId) {
+          matchedCourse = courses.find((c) => c.id === autoPiano.courseId) || null;
+        }
         const deptRaw = String(pickCol(r, ['PHÂN MÔN']) || '').trim();
         const englishSubjects = ['phonics', 'starters', 'movers', 'flyers', 'giao tiếp', 'ielts', 'tiếng anh'];
         const department =
           deptRaw ||
           matchedCourse?.department ||
           (englishSubjects.some((k) => `${subject} ${courseInput}`.toLowerCase().includes(k)) ? 'Tiếng Anh' : 'Âm nhạc');
-        const finalSubject = subject || matchedCourse?.subject || 'Piano';
-        const classFormat = String(pickCol(r, ['HÌNH THỨC']) || matchedCourse?.class_format || 'Cá nhân').trim();
-        const level = String(pickCol(r, ['TRÌNH ĐỘ']) || matchedCourse?.level || '').trim();
-        const curriculumName = String(pickCol(r, ['GIÁO TRÌNH']) || '').trim();
+        const finalSubject = subject || autoPiano?.subject || matchedCourse?.subject || 'Piano';
+        const classFormat = autoPiano?.classFormat || rawFmt || "Cá nhân 30'";
+        const level = autoPiano?.level || rawLvl || '';
+        const curriculumName = autoPiano?.curriculumName || rawCurriculumInput;
         const teacherText = String(pickCol(r, ['GIÁO VIÊN']) || '').trim().toLowerCase();
         const matchedTeacher = teachers.find((t) => teacherText && (t.short_name.toLowerCase() === teacherText || t.full_name.toLowerCase() === teacherText));
-        const totalSessions = Math.max(1, Number(pickCol(r, ['SỐ BUỔI'])) || matchedCourse?.sessions_count || 12);
-        const perSession = Number(pickCol(r, ['MỨC HP/BUỔI'])) || (matchedCourse ? Math.round(matchedCourse.price / Math.max(1, matchedCourse.sessions_count)) : 250000);
-        const rawTuition = Number(pickCol(r, ['MỨC HP'])) || (matchedCourse?.price || perSession * totalSessions);
+        const totalSessions = Math.max(1, rawSess || autoPiano?.sessionsCount || 12);
+        const perSession = Number(pickCol(r, ['MỨC HP/BUỔI'])) || autoPiano?.feePerSession || (matchedCourse ? Math.round(matchedCourse.price / Math.max(1, matchedCourse.sessions_count)) : 250000);
+        const rawTuition = Number(pickCol(r, ['MỨC HP'])) || autoPiano?.tuitionFee || (matchedCourse?.price || perSession * totalSessions);
         const discount = Math.max(0, Number(pickCol(r, ['GIẢM HP'])) || 0);
         const finalFee = Math.max(0, rawTuition - discount);
         const studyDays = normalizeStudyDaysCompact(pickCol(r, ['NGÀY HỌC']));
         const studyTime = normalizeStudyTime(pickCol(r, ['GIỜ HỌC']));
         const startDate = normalizeDateFlexible(pickCol(r, ['NGÀY BẮT ĐẦU', 'NGÀY ĐỔI GT'])) || todayISO();
-        const courseName = courseInput && courseInput !== 'Theo sheet' ? courseInput : matchedCourse?.name || `${finalSubject} ${classFormat} ${totalSessions}b`;
+        const courseName =
+          courseInput && courseInput !== 'Theo sheet'
+            ? mappedCourseName
+            : autoPiano?.courseName || matchedCourse?.name || `${finalSubject} ${classFormat} ${totalSessions}b`;
 
         const dupEnr = await db.get(
           "SELECT id FROM enrollments WHERE student_id = ? AND course_name = ? AND status = 'Đang học'",
@@ -1330,7 +1610,7 @@ export async function enrichCheckinsWithShiftStatus(dbHandle, checkins) {
       for (const ev of evs) {
         if (ev.attendance_status === 'excused' || ev.attendance_status === 'excused_no_makeup') continue;
         const tKey = normalizeShiftTimeKey(ev.study_time);
-        seen.add(ev.class_format === 'Cá nhân' ? `${tKey}_e${ev.enrollment_id}` : `${tKey}_${ev.class_format}`);
+        seen.add(isIndividualClassFormat(ev.class_format) ? `${tKey}_e${ev.enrollment_id}` : `${tKey}_${ev.class_format}`);
         const range = parseTimeRangeMinutes(ev.study_time);
         if (range) {
           if (range.start < minStart) minStart = range.start;
@@ -1500,7 +1780,7 @@ export async function computeTeacherPayroll(dbHandle, monthYm, forcedDept = null
       student_count: sh.students.length,
     }));
 
-    const shifts1on1 = shiftsBreakdown.filter((sh) => sh.class_format === 'Cá nhân').length;
+    const shifts1on1 = shiftsBreakdown.filter((sh) => isIndividualClassFormat(sh.class_format)).length;
     const shifts2hv = shiftsBreakdown.filter((sh) => sh.class_format === '2HV').length;
     const shiftsGroup = shiftsBreakdown.filter((sh) => sh.class_format === 'Nhóm').length;
 
