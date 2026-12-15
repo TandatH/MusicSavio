@@ -931,58 +931,59 @@ test('Web Excel import template includes native Excel dropdowns, live formulas, 
         '-c',
         `import json, openpyxl, sys
 wb = openpyxl.load_workbook(sys.argv[1], data_only=False)
-ws = wb['DS HỌC VIÊN']
+ws = wb['DS HỌC VIÊN Full']
 dvs = [{'sqref': str(dv.sqref), 'formula1': dv.formula1, 'type': dv.type, 'showDropDown': dv.showDropDown} for dv in ws.data_validations.dataValidation]
 print(json.dumps({
   'sheets': wb.sheetnames,
-  'headers': [ws.cell(1, c).value for c in range(1, 29)],
+  'headers': [ws.cell(4, c).value for c in range(1, 27)],
   'dvs': dvs,
-  'o2': ws['O2'].value,
-  'r2': ws['R2'].value,
-  'x2': ws['X2'].value,
-  'y2': ws['Y2'].value,
+  'j5': ws['J5'].value,
+  'r5': ws['R5'].value,
+  's5': ws['S5'].value,
+  'u5': ws['U5'].value,
 }, ensure_ascii=False))`,
         outPath,
       ],
       { encoding: 'utf8' }
     );
     const info = JSON.parse(pyCheck);
-    assert.deepEqual(info.sheets, ['DS HỌC VIÊN', 'KHÓA HỌC', 'BẢNG GIÁ KHÓA HỌC', 'DANH MỤC']);
-    // Exact original 28 column headers preserved in identical order
+    assert.deepEqual(info.sheets, ['DS HỌC VIÊN Full', 'GIÁO TRÌNH', 'NGÀY LỄ NGHỈ', 'KHÓA HỌC', 'GIÁO VIÊN', 'NHẬP KHÓA HỌC']);
+    // Matches user's DSHV Happy Days.xlsx columns + HÌNH THỨC LỚP (K)
     assert.deepEqual(info.headers, [
-      'STT', 'MÃ HV', 'TÊN', 'HỌ VÀ TÊN HV', 'NGÀY SINH', 'NĂM SINH', 'GIỚI TÍNH', 'TÔN GIÁO',
-      'TÊN PHỤ HUYNH', 'ĐIỆN THOẠI', 'CƠ SỞ', 'PHÂN MÔN', 'BỘ MÔN', 'HÌNH THỨC', 'TRÌNH ĐỘ',
-      'GIÁO TRÌNH', 'NGÀY ĐỔI GT', 'KHÓA HỌC', 'GIÁO VIÊN', 'NGÀY HỌC', 'GIỜ HỌC',
-      'NGÀY BẮT ĐẦU', 'SỐ BUỔI', 'MỨC HP/BUỔI', 'MỨC HP', 'GIẢM HP', 'CÁC CUỘC THI & CHỨNG CHỈ', 'GHI CHÚ',
+      'STT', 'TÊN', 'HỌ VÀ TÊN HV', 'NGÀY SINH', 'Năm sinh', 'TÊN PHỤ HUYNH', 'ĐIỆN THOẠI',
+      'BỘ MÔN', 'GIÁO TRÌNH', 'TRÌNH ĐỘ', 'HÌNH THỨC LỚP', 'NGÀY ĐỔI GT', 'TÔN GIÁO', 'GIỚI TÍNH',
+      'GIÁO VIÊN', 'NGÀY HỌC', 'GIỜ HỌC', 'KHÓA HỌC', 'MỨC HP/BUỔI', 'SỐ BUỔI', 'MỨC HP',
+      'NGÀY BẮT ĐẦU', 'DỰ KIẾN KẾT THÚC', 'SỐ BUỔI CÒN LẠI', 'GIẢM HP', 'GHI CHÚ',
     ]);
-    assert.ok(info.dvs.length >= 11);
+    assert.ok(info.dvs.length >= 9);
 
     const dvMap = Object.fromEntries(info.dvs.map((d) => [d.sqref, d]));
-    assert.ok(dvMap['N2:N200'], 'Missing HÌNH THỨC dropdown on N2:N200');
-    assert.ok(dvMap['P2:P200'], 'Missing GIÁO TRÌNH dropdown on P2:P200');
-    assert.ok(dvMap['R2:R200'], 'Missing KHÓA HỌC dropdown on R2:R200');
-    assert.ok(dvMap['S2:S200'], 'Missing GIÁO VIÊN dropdown on S2:S200');
-    assert.ok(dvMap['T2:T200'], 'Missing NGÀY HỌC dropdown on T2:T200');
-    assert.ok(dvMap['W2:W200'], 'Missing SỐ BUỔI dropdown on W2:W200');
+    assert.ok(dvMap['H5:H200'], 'Missing BỘ MÔN dropdown on H5:H200');
+    assert.ok(dvMap['I5:I200'], 'Missing GIÁO TRÌNH dropdown on I5:I200');
+    assert.ok(dvMap['K5:K200'], 'Missing HÌNH THỨC LỚP dropdown on K5:K200');
+    assert.ok(dvMap['O5:O200'], 'Missing GIÁO VIÊN dropdown on O5:O200');
+    assert.ok(dvMap['P5:P200'], 'Missing NGÀY HỌC dropdown on P5:P200');
+    assert.ok(dvMap['R5:R200'], 'Missing KHÓA HỌC dropdown on R5:R200');
+    assert.ok(dvMap['T5:T200'], 'Missing SỐ BUỔI dropdown on T5:T200');
     // Crucial OOXML check: showDropDown must NOT be True (True hides dropdown button in Excel)
     for (const d of info.dvs) {
       assert.notEqual(d.showDropDown, true);
     }
-    assert.match(String(info.o2), /VLOOKUP\(P2/);
-    assert.match(String(info.r2), /BẢNG GIÁ KHÓA HỌC/);
-    assert.match(String(info.y2), /KHÓA HỌC/);
-    assert.match(String(info.x2), /ROUND\(Y2\/W2,0\)/);
+    assert.match(String(info.j5), /VLOOKUP\(I5/);
+    assert.match(String(info.r5), /NHẬP KHÓA HỌC/);
+    assert.match(String(info.u5), /KHÓA HỌC/);
+    assert.match(String(info.s5), /ROUND\(U5\/T5,0\)/);
 
-    // 2. Round-trip import: user enters only Name + Hình thức (N) + Giáo trình (P) + Số buổi (W)
+    // 2. Round-trip import: user enters only Name + Giáo trình (I) + Hình thức lớp (K) + Số buổi (T)
     const wb = XLSX.read(buf, { type: 'buffer' });
-    const ws = wb.Sheets['DS HỌC VIÊN'];
-    ws['C3'] = { t: 's', v: 'Bình' };
-    ws['D3'] = { t: 's', v: 'Trần Minh Bình' };
-    ws['N3'] = { t: 's', v: '2HV' };
-    ws['P3'] = { t: 's', v: 'Adv 2B' };
-    ws['T3'] = { t: 's', v: '3,5' };
-    ws['U3'] = { t: 's', v: '18:00-19:00' };
-    ws['W3'] = { t: 'n', v: 12 };
+    const ws = wb.Sheets['DS HỌC VIÊN Full'];
+    ws['B6'] = { t: 's', v: 'Bình' };
+    ws['C6'] = { t: 's', v: 'Trần Minh Bình' };
+    ws['I6'] = { t: 's', v: 'Adv 2B' };
+    ws['K6'] = { t: 's', v: '2HV' };
+    ws['P6'] = { t: 's', v: '3,5' };
+    ws['Q6'] = { t: 's', v: '18:00-19:00' };
+    ws['T6'] = { t: 'n', v: 12 };
     const modifiedBuf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
 
     const importRes = await importStudentsFromExcelBuffer(modifiedBuf);

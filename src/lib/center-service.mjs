@@ -894,35 +894,100 @@ export async function buildTemplateWorkbookBuffer() {
   await ensurePianoCatalogSynced(db);
 
   const courses = await db.all('SELECT * FROM courses WHERE active = 1 ORDER BY subject, name');
-  const teachers = await db.all('SELECT short_name, full_name FROM teachers WHERE active = 1 ORDER BY short_name ASC');
-  const branches = await db.all('SELECT name FROM branches ORDER BY id ASC');
+  const teachers = await db.all('SELECT * FROM teachers WHERE active = 1 ORDER BY short_name ASC');
+  const curriculums = await db.all('SELECT * FROM curriculums ORDER BY department, name');
+  const holidays = await db.all(
+    `SELECT h.holiday_date, h.name, COALESCE(b.name, 'Tất cả') as branch_name
+     FROM holidays h LEFT JOIN branches b ON b.id = h.branch_id
+     ORDER BY h.holiday_date ASC`
+  );
 
-  const branchNames = branches.length ? branches.map((b) => b.name) : ['Happy Days'];
-  const teacherNames = teachers.length ? teachers.map((t) => t.short_name) : ['Sr Hà', 'Sr Mỹ Anh', 'Sr Bích'];
-  const formatNames = CLASS_FORMATS.map((f) => f.value);
+  const teacherNames = teachers.length ? teachers.map((t) => t.short_name) : ['Sr Mỹ Anh', 'Sr Hà', 'Sr Bích'];
+  const formatNames = CLASS_FORMATS.map((f) => f.value); // Nhóm, Cá nhân 30', Cá nhân 45', 2HV
   const sessionChoices = [24, 12, 8, 57, 30];
-  const studyDayChoices = ['2,4', '3,5', '4,6', '5,7', '2,6', '3,7', '7,CN', '7', 'CN'];
+  const studyDayChoices = ['2,4', '3,5', '4,6', '5,7', '2,6', '3,7', '7,CN', '2', '3', '4', '5', '6', '7', 'CN'];
   const genderChoices = ['Nữ', 'Nam'];
   const religionChoices = ['Không', 'Công giáo', 'Phật giáo', 'Tin Lành'];
-  const subjectChoices = ['Piano', 'Piano LCM', 'Guitar', 'Trống', 'Thanh nhạc', 'Violin', 'Kèn / Ukulele'];
+  const subjectChoices = ['Piano', 'Piano LCM', 'Guitar', 'Trống', 'Thanh nhạc', 'Violin'];
 
   const wb = XLSX.utils.book_new();
   const today = todayISO();
 
-  // Map live DB prices onto OFFICIAL_PIANO_COURSES so formulas reflect any admin price edits
   const livePriceByName = new Map(
     courses.map((c) => [String(c.name || '').trim().toLowerCase(), Number(c.price || 0)])
   );
 
-  // Build lookup matrix rows for sheet "BẢNG GIÁ KHÓA HỌC"
-  const lookupRows = [['MÃ TRA CỨU', 'KHÓA HỌC', 'NHÓM GIÁ', 'HÌNH THỨC', 'SỐ BUỔI', 'MỨC HP', 'HP/TIẾT']];
+  // Sheet 2: GIÁO TRÌNH (exact same columns as DSHV Happy Days.xlsx)
+  const currSheetRows = [['Tên học cụ', 'Ngày', 'Giá nhập', 'Giá bán', 'SL nhập', 'SL đã bán', 'Tồn kho', 'Sắp hết?', 'Trung tâm']];
+  for (const g of curriculums) {
+    const rIdx = currSheetRows.length + 1;
+    currSheetRows.push([
+      g.name,
+      g.import_date || '',
+      Number(g.cost_price || 0),
+      Number(g.sell_price || 0),
+      Number(g.qty_in || 0),
+      Number(g.qty_sold || 0),
+      { t: 'n', f: `E${rIdx}-F${rIdx}`, v: Number(g.stock || 0) },
+      { t: 's', f: `IF(G${rIdx}<=5,"Có","Không")`, v: Number(g.stock || 0) <= 5 ? 'Có' : 'Không' },
+      g.branch_name || 'Happy Days',
+    ]);
+  }
+
+  // Sheet 3: NGÀY LỄ NGHỈ
+  const holidaySheetRows = [['NGÀY NGHỈ', 'TÊN DỊP LỄ / NGHỈ', 'CƠ SỞ']];
+  for (const h of holidays) {
+    holidaySheetRows.push([h.holiday_date, h.name, h.branch_name || 'Tất cả']);
+  }
+
+  // Sheet 4: KHÓA HỌC (exact same base columns as DSHV Happy Days.xlsx: STT, Tên khoá học, Số buổi khoá học, Giá khoá học + Hình thức, Trình độ, HP/tiết)
+  const courseSheetRows = [
+    ['STT', 'Tên khoá học', 'Số buổi khoá học', 'Giá khoá học', 'Hình thức', 'Trình độ', 'HP / tiết'],
+  ];
+  courses.forEach((c, idx) => {
+    const rIdx = idx + 2;
+    const sess = Number(c.sessions_count || 12);
+    const price = Number(c.price || 0);
+    courseSheetRows.push([
+      idx + 1,
+      c.name,
+      sess,
+      price,
+      c.class_format || '',
+      c.level || '',
+      { t: 'n', f: `ROUND(D${rIdx}/MAX(1,C${rIdx}),0)`, v: Math.round(price / Math.max(1, sess)) },
+    ]);
+  });
+  const courseLastRow = Math.max(2, courseSheetRows.length);
+
+  // Sheet 5: GIÁO VIÊN (exact same columns as DSHV Happy Days.xlsx)
+  const teacherSheetRows = [
+    ['HỌ VÀ TÊN', 'Tên GV', 'Email', 'SĐT', 'Ngày làm việc', 'Số tiết', 'Mức lương', 'Lịch sử làm việc'],
+  ];
+  for (const t of teachers) {
+    teacherSheetRows.push([
+      t.full_name,
+      t.short_name,
+      t.email || '',
+      t.phone || '',
+      t.work_days || '',
+      t.periods_note || '',
+      t.pay_type === 'base_salary' ? `${Number(t.rate_amount || 0).toLocaleString('vi-VN')}/tháng` : `${Number(t.rate_amount || 0).toLocaleString('vi-VN')}/tiết`,
+      t.work_history || '',
+    ]);
+  }
+  const teacherLastRow = Math.max(2, teacherSheetRows.length);
+
+  // Sheet 6: NHẬP KHÓA HỌC (Reference sheet for all dropdowns + composite lookup table for auto-pricing)
+  const currLastRow = PIANO_CURRICULUMS.length + 1; // rows 2..34
+  const lookupPairs = [];
   for (const c of OFFICIAL_PIANO_COURSES) {
     const groups = Array.isArray(c.pricingGroups) ? c.pricingGroups : [c.pricingGroup];
     const sessList = Array.isArray(c.allowedSessions) ? c.allowedSessions : [c.sessions];
     const livePrice = livePriceByName.get(c.name.toLowerCase()) || c.price;
     for (const grp of groups) {
       for (const s of sessList) {
-        lookupRows.push([
+        lookupPairs.push([
           `${grp}|${c.classFormat}|${s}`,
           c.name,
           grp,
@@ -934,233 +999,227 @@ export async function buildTemplateWorkbookBuffer() {
       }
     }
   }
-  const lookupLastRow = lookupRows.length;
+  const lookupLastRow = lookupPairs.length + 1;
 
-  // Build sheet "KHÓA HỌC"
-  const courseSheetRows = [
-    ['TÊN KHÓA HỌC', 'BỘ MÔN', 'HÌNH THỨC', 'TRÌNH ĐỘ', 'SỐ BUỔI', 'GIÁ KHÓA HỌC', 'ĐƠN GIÁ / BUỔI', 'THỜI LƯỢNG (PHÚT)'],
-  ];
-  for (const c of courses) {
-    const rIdx = courseSheetRows.length + 1;
-    courseSheetRows.push([
-      c.name,
-      c.subject,
-      c.class_format,
-      c.level || '',
-      Number(c.sessions_count || 12),
-      Number(c.price || 0),
-      { t: 'n', f: `ROUND(F${rIdx}/MAX(1,E${rIdx}),0)` },
-      Number(c.duration_minutes || 60),
-    ]);
-  }
-  const courseLastRow = Math.max(2, courseSheetRows.length);
-
-  // Build sheet "DANH MỤC" backing all Excel dropdowns
-  const currLastRow = PIANO_CURRICULUMS.length + 1; // row 2..34
   const maxRefRows = Math.max(
     PIANO_CURRICULUMS.length,
+    lookupPairs.length,
     formatNames.length,
     sessionChoices.length,
-    branchNames.length,
-    teacherNames.length,
     studyDayChoices.length,
     genderChoices.length,
     religionChoices.length,
-    subjectChoices.length
+    subjectChoices.length,
+    teacherNames.length
   );
+
   const refRows = [
     [
-      'GIÁO TRÌNH',
-      'TRÌNH ĐỘ',
-      'NHÓM GIÁ',
-      'HÌNH THỨC',
-      'SỐ BUỔI',
-      'CƠ SỞ',
-      'GIÁO VIÊN',
-      'NGÀY HỌC',
-      'GIỚI TÍNH',
-      'TÔN GIÁO',
-      'BỘ MÔN',
+      'GIÁO TRÌNH', 'TRÌNH ĐỘ', 'NHÓM GIÁ', 'HÌNH THỨC LỚP', 'SỐ BUỔI',
+      'BỘ MÔN', 'NGÀY HỌC', 'GIỚI TÍNH', 'TÔN GIÁO', 'GIÁO VIÊN', '',
+      'MÃ TRA CỨU', 'KHÓA HỌC', 'NHÓM GIÁ', 'HÌNH THỨC', 'SỐ BUỔI', 'HỌC PHÍ', 'HP/TIẾT',
     ],
   ];
   for (let i = 0; i < maxRefRows; i += 1) {
     const curr = PIANO_CURRICULUMS[i];
+    const lk = lookupPairs[i];
     refRows.push([
       curr ? curr.name : '',
       curr ? curr.level : '',
       curr ? curr.pricingGroup : '',
       formatNames[i] ?? '',
       sessionChoices[i] ?? '',
-      branchNames[i] ?? '',
-      teacherNames[i] ?? '',
+      subjectChoices[i] ?? '',
       studyDayChoices[i] ?? '',
       genderChoices[i] ?? '',
       religionChoices[i] ?? '',
-      subjectChoices[i] ?? '',
+      teacherNames[i] ?? '',
+      '',
+      lk ? lk[0] : '',
+      lk ? lk[1] : '',
+      lk ? lk[2] : '',
+      lk ? lk[3] : '',
+      lk ? lk[4] : '',
+      lk ? lk[5] : '',
+      lk ? lk[6] : '',
     ]);
   }
 
-  // Build sheet 1: "DS HỌC VIÊN" — KEEP EXACT ORIGINAL 28 COLUMNS (A..AB), only add dropdowns & auto formulas
+  // Sheet 1: DS HỌC VIÊN Full — EXACT structure of user's DSHV Happy Days.xlsx
+  // Row 1: Title, Row 2: Note, Row 3: Blank, Row 4: Headers (A..Z), Row 5..200: Data rows with dropdowns & auto formulas
+  // Added column K = HÌNH THỨC LỚP so user picks 3 dropdowns (I: GIÁO TRÌNH, K: HÌNH THỨC LỚP, T: SỐ BUỔI)
+  // -> auto fills J (TRÌNH ĐỘ), R (KHÓA HỌC), U (MỨC HP), S (MỨC HP/BUỔI)!
   const MAX_INPUT_ROW = 200;
   const hvHeaders = [
     'STT',
-    'MÃ HV',
     'TÊN',
     'HỌ VÀ TÊN HV',
     'NGÀY SINH',
-    'NĂM SINH',
-    'GIỚI TÍNH',
-    'TÔN GIÁO',
+    'Năm sinh',
     'TÊN PHỤ HUYNH',
     'ĐIỆN THOẠI',
-    'CƠ SỞ',
-    'PHÂN MÔN',
     'BỘ MÔN',
-    'HÌNH THỨC',
-    'TRÌNH ĐỘ',
     'GIÁO TRÌNH',
+    'TRÌNH ĐỘ',
+    'HÌNH THỨC LỚP',
     'NGÀY ĐỔI GT',
-    'KHÓA HỌC',
+    'TÔN GIÁO',
+    'GIỚI TÍNH',
     'GIÁO VIÊN',
     'NGÀY HỌC',
     'GIỜ HỌC',
-    'NGÀY BẮT ĐẦU',
-    'SỐ BUỔI',
+    'KHÓA HỌC',
     'MỨC HP/BUỔI',
+    'SỐ BUỔI',
     'MỨC HP',
+    'NGÀY BẮT ĐẦU',
+    'DỰ KIẾN KẾT THÚC',
+    'SỐ BUỔI CÒN LẠI',
     'GIẢM HP',
-    'CÁC CUỘC THI & CHỨNG CHỈ',
     'GHI CHÚ',
   ];
 
-  // Column map (exact original order):
-  // N = HÌNH THỨC, O = TRÌNH ĐỘ, P = GIÁO TRÌNH, R = KHÓA HỌC, W = SỐ BUỔI, X = MỨC HP/BUỔI, Y = MỨC HP
+  // Column map on DS HỌC VIÊN Full:
+  // A=STT, B=TÊN, C=HỌ VÀ TÊN HV, D=NGÀY SINH, E=Năm sinh, F=TÊN PHỤ HUYNH, G=ĐIỆN THOẠI,
+  // H=BỘ MÔN, I=GIÁO TRÌNH, J=TRÌNH ĐỘ, K=HÌNH THỨC LỚP, L=NGÀY ĐỔI GT, M=TÔN GIÁO, N=GIỚI TÍNH,
+  // O=GIÁO VIÊN, P=NGÀY HỌC, Q=GIỜ HỌC, R=KHÓA HỌC, S=MỨC HP/BUỔI, T=SỐ BUỔI, U=MỨC HP,
+  // V=NGÀY BẮT ĐẦU, W=DỰ KIẾN KẾT THÚC, X=SỐ BUỔI CÒN LẠI, Y=GIẢM HP, Z=GHI CHÚ
   const makeAutoFormulas = (r) => ({
-    stt: { t: 'n', f: `IF(D${r}="","",ROW()-1)` },
-    level: { t: 's', f: `IF(P${r}="","",IFERROR(VLOOKUP(P${r},'DANH MỤC'!$A$2:$C$${currLastRow},2,FALSE),""))` },
+    stt: { t: 'n', f: `IF(C${r}="","",ROW()-4)` },
+    level: { t: 's', f: `IF(I${r}="","",IFERROR(VLOOKUP(I${r},'NHẬP KHÓA HỌC'!$A$2:$C$${currLastRow},2,FALSE),""))` },
     course: {
       t: 's',
-      f: `IF(OR(P${r}="",N${r}="",W${r}=""),"",IFERROR(VLOOKUP(VLOOKUP(P${r},'DANH MỤC'!$A$2:$C$${currLastRow},3,FALSE)&"|"&N${r}&"|"&W${r},'BẢNG GIÁ KHÓA HỌC'!$A$2:$G$${lookupLastRow},2,FALSE),""))`,
+      f: `IF(OR(I${r}="",K${r}="",T${r}=""),"",IFERROR(VLOOKUP(VLOOKUP(I${r},'NHẬP KHÓA HỌC'!$A$2:$C$${currLastRow},3,FALSE)&"|"&K${r}&"|"&T${r},'NHẬP KHÓA HỌC'!$L$2:$R$${lookupLastRow},2,FALSE),""))`,
     },
-    perSession: { t: 'n', f: `IF(OR(Y${r}="",W${r}=""),"",ROUND(Y${r}/W${r},0))` },
+    perSession: { t: 'n', f: `IF(OR(U${r}="",T${r}=""),"",ROUND(U${r}/T${r},0))` },
     tuition: {
       t: 'n',
-      f: `IF(R${r}="","",IFERROR(VLOOKUP(R${r},'KHÓA HỌC'!$A$2:$F$${courseLastRow},6,FALSE),""))`,
+      f: `IF(R${r}="","",IFERROR(VLOOKUP(R${r},'KHÓA HỌC'!$B$2:$D$${courseLastRow},3,FALSE),""))`,
     },
   });
 
-  const sampleFormulas = makeAutoFormulas(2);
+  const sampleFormulas = makeAutoFormulas(5);
   const samplePrice = livePriceByName.get('sc1 & sc2_cn 30_12b') || 3060000;
 
   const hvRows = [
+    ['DANH SÁCH HỌC VIÊN 2026 - 2027'],
+    ['', '', 'Thông tin có thể thay đổi, chỉnh sửa — Chọn nút xổ xuống ở GIÁO TRÌNH (I) + HÌNH THỨC LỚP (K) + SỐ BUỔI (T) để tự nhảy TRÌNH ĐỘ, KHÓA HỌC & MỨC HP'],
+    [],
     hvHeaders,
     [
       { ...sampleFormulas.stt, v: 1 },
-      'HV001',
       'An',
       'Lê Thụy Tâm An',
-      '2016-01-30',
+      '30/01/2016',
       2016,
-      'Nữ',
-      'Công giáo',
       'Chị Diệu Trang',
       '0909759026',
-      branchNames[0],
-      'Âm nhạc',
       'Piano',
-      "Cá nhân 30'",
-      { ...sampleFormulas.level, v: 'SC2' },
       'Adv 1',
-      today,
-      { ...sampleFormulas.course, v: 'SC1 & SC2_CN 30_12b' },
+      { ...sampleFormulas.level, v: 'SC2' },
+      "Cá nhân 30'",
+      '12/10/2026',
+      'Công giáo',
+      'Nữ',
       teacherNames[0],
       '2,4',
-      '17:00-17:45',
-      today,
-      12,
+      '17:00-17:30',
+      { ...sampleFormulas.course, v: 'SC1 & SC2_CN 30_12b' },
       { ...sampleFormulas.perSession, v: Math.round(samplePrice / 12) },
+      12,
       { ...sampleFormulas.tuition, v: samplePrice },
-      0,
+      today,
       '',
+      '',
+      0,
       '',
     ],
   ];
 
-  for (let r = 3; r <= MAX_INPUT_ROW; r += 1) {
+  for (let r = 6; r <= MAX_INPUT_ROW; r += 1) {
     const f = makeAutoFormulas(r);
     hvRows.push([
-      f.stt, '', '', '', '', '', '', '', '', '', '', '', '',
-      '', f.level, '', '', f.course, '', '', '', '', '', f.perSession, f.tuition, '', '', '',
+      f.stt, '', '', '', '', '', '', '',
+      '', f.level, '', '', '', '', '', '', '',
+      f.course, f.perSession, '', f.tuition,
+      '', '', '', '', '',
     ]);
   }
 
   const wsHv = XLSX.utils.aoa_to_sheet(hvRows);
   wsHv['!cols'] = [
-    { wch: 5 },  { wch: 10 }, { wch: 12 }, { wch: 24 }, { wch: 12 }, { wch: 10 },
-    { wch: 10 }, { wch: 12 }, { wch: 20 }, { wch: 14 }, { wch: 14 }, { wch: 11 },
-    { wch: 13 }, { wch: 14 }, { wch: 11 }, { wch: 22 }, { wch: 13 }, { wch: 24 },
-    { wch: 14 }, { wch: 11 }, { wch: 13 }, { wch: 13 }, { wch: 10 }, { wch: 14 },
-    { wch: 14 }, { wch: 12 }, { wch: 26 }, { wch: 26 },
+    { wch: 5 },  { wch: 11 }, { wch: 24 }, { wch: 12 }, { wch: 9 },  { wch: 20 },
+    { wch: 13 }, { wch: 13 }, { wch: 22 }, { wch: 10 }, { wch: 14 }, { wch: 12 },
+    { wch: 12 }, { wch: 10 }, { wch: 14 }, { wch: 10 }, { wch: 13 }, { wch: 24 },
+    { wch: 14 }, { wch: 10 }, { wch: 14 }, { wch: 13 }, { wch: 14 }, { wch: 14 },
+    { wch: 12 }, { wch: 24 },
   ];
-  wsHv['!autofilter'] = { ref: `A1:AB${MAX_INPUT_ROW}` };
+  wsHv['!autofilter'] = { ref: `A4:Z${MAX_INPUT_ROW}` };
+
+  const wsCurr = XLSX.utils.aoa_to_sheet(currSheetRows);
+  wsCurr['!cols'] = [
+    { wch: 28 }, { wch: 12 }, { wch: 12 }, { wch: 12 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 16 },
+  ];
+
+  const wsHoliday = XLSX.utils.aoa_to_sheet(holidaySheetRows);
+  wsHoliday['!cols'] = [{ wch: 15 }, { wch: 30 }, { wch: 16 }];
 
   const wsCourse = XLSX.utils.aoa_to_sheet(courseSheetRows);
-  wsCourse['!cols'] = [
-    { wch: 26 }, { wch: 13 }, { wch: 14 }, { wch: 14 }, { wch: 10 }, { wch: 15 }, { wch: 15 }, { wch: 16 },
-  ];
+  wsCourse['!cols'] = [{ wch: 6 }, { wch: 26 }, { wch: 16 }, { wch: 15 }, { wch: 14 }, { wch: 14 }, { wch: 14 }];
 
-  const wsLookup = XLSX.utils.aoa_to_sheet(lookupRows);
-  wsLookup['!cols'] = [
-    { wch: 28 }, { wch: 22 }, { wch: 14 }, { wch: 14 }, { wch: 10 }, { wch: 15 }, { wch: 14 },
+  const wsTeacher = XLSX.utils.aoa_to_sheet(teacherSheetRows);
+  wsTeacher['!cols'] = [
+    { wch: 22 }, { wch: 14 }, { wch: 24 }, { wch: 13 }, { wch: 22 }, { wch: 14 }, { wch: 16 }, { wch: 18 },
   ];
 
   const wsRef = XLSX.utils.aoa_to_sheet(refRows);
   wsRef['!cols'] = [
-    { wch: 24 }, { wch: 11 }, { wch: 14 }, { wch: 14 }, { wch: 10 }, { wch: 16 },
-    { wch: 16 }, { wch: 11 }, { wch: 10 }, { wch: 14 }, { wch: 15 },
+    { wch: 24 }, { wch: 10 }, { wch: 13 }, { wch: 14 }, { wch: 10 },
+    { wch: 13 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 14 }, { wch: 3 },
+    { wch: 28 }, { wch: 22 }, { wch: 13 }, { wch: 14 }, { wch: 10 }, { wch: 14 }, { wch: 12 },
   ];
 
-  XLSX.utils.book_append_sheet(wb, wsHv, 'DS HỌC VIÊN');
+  XLSX.utils.book_append_sheet(wb, wsHv, 'DS HỌC VIÊN Full');
+  XLSX.utils.book_append_sheet(wb, wsCurr, 'GIÁO TRÌNH');
+  XLSX.utils.book_append_sheet(wb, wsHoliday, 'NGÀY LỄ NGHỈ');
   XLSX.utils.book_append_sheet(wb, wsCourse, 'KHÓA HỌC');
-  XLSX.utils.book_append_sheet(wb, wsLookup, 'BẢNG GIÁ KHÓA HỌC');
-  XLSX.utils.book_append_sheet(wb, wsRef, 'DANH MỤC');
+  XLSX.utils.book_append_sheet(wb, wsTeacher, 'GIÁO VIÊN');
+  XLSX.utils.book_append_sheet(wb, wsRef, 'NHẬP KHÓA HỌC');
 
   const rawBuf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
 
   const dropdowns = [
-    { sqref: `G2:G${MAX_INPUT_ROW}`, formula1: `'DANH MỤC'!$I$2:$I$${1 + genderChoices.length}` },
-    { sqref: `H2:H${MAX_INPUT_ROW}`, formula1: `'DANH MỤC'!$J$2:$J$${1 + religionChoices.length}`, errorStyle: 'information' },
-    { sqref: `K2:K${MAX_INPUT_ROW}`, formula1: `'DANH MỤC'!$F$2:$F$${1 + branchNames.length}` },
-    { sqref: `L2:L${MAX_INPUT_ROW}`, formula1: '"Âm nhạc"' },
-    { sqref: `M2:M${MAX_INPUT_ROW}`, formula1: `'DANH MỤC'!$K$2:$K$${1 + subjectChoices.length}`, errorStyle: 'information' },
+    { sqref: `H5:H${MAX_INPUT_ROW}`, formula1: `'NHẬP KHÓA HỌC'!$F$2:$F$${1 + subjectChoices.length}`, errorStyle: 'information' },
     {
-      sqref: `N2:N${MAX_INPUT_ROW}`,
-      formula1: `'DANH MỤC'!$D$2:$D$${1 + formatNames.length}`,
+      sqref: `I5:I${MAX_INPUT_ROW}`,
+      formula1: `'NHẬP KHÓA HỌC'!$A$2:$A$${currLastRow}`,
       errorStyle: 'information',
-      promptTitle: 'Chọn Hình thức lớp',
+      promptTitle: '1. Chọn Giáo trình',
+      prompt: 'Chọn giáo trình Piano hoặc LCM để tự động điền Trình độ (J), Khóa học (R) và Mức HP (U).',
+    },
+    {
+      sqref: `K5:K${MAX_INPUT_ROW}`,
+      formula1: `'NHẬP KHÓA HỌC'!$D$2:$D$${1 + formatNames.length}`,
+      errorStyle: 'information',
+      promptTitle: '2. Chọn Hình thức lớp',
       prompt: "Chọn Nhóm, Cá nhân 30', Cá nhân 45' hoặc 2HV.",
     },
+    { sqref: `M5:M${MAX_INPUT_ROW}`, formula1: `'NHẬP KHÓA HỌC'!$I$2:$I$${1 + religionChoices.length}`, errorStyle: 'information' },
+    { sqref: `N5:N${MAX_INPUT_ROW}`, formula1: `'NHẬP KHÓA HỌC'!$H$2:$H$${1 + genderChoices.length}` },
+    { sqref: `O5:O${MAX_INPUT_ROW}`, formula1: `'GIÁO VIÊN'!$B$2:$B$${teacherLastRow}`, errorStyle: 'information' },
+    { sqref: `P5:P${MAX_INPUT_ROW}`, formula1: `'NHẬP KHÓA HỌC'!$G$2:$G$${1 + studyDayChoices.length}`, errorStyle: 'information' },
     {
-      sqref: `P2:P${MAX_INPUT_ROW}`,
-      formula1: `'DANH MỤC'!$A$2:$A$${currLastRow}`,
-      errorStyle: 'information',
-      promptTitle: 'Chọn Giáo trình',
-      prompt: 'Chọn giáo trình Piano hoặc LCM để tự động điền Trình độ (O), Khóa học (R) và Mức HP (Y).',
-    },
-    {
-      sqref: `R2:R${MAX_INPUT_ROW}`,
-      formula1: `'KHÓA HỌC'!$A$2:$A$${courseLastRow}`,
+      sqref: `R5:R${MAX_INPUT_ROW}`,
+      formula1: `'KHÓA HỌC'!$B$2:$B$${courseLastRow}`,
       errorStyle: 'information',
       promptTitle: 'Khóa học (Tự động hoặc chọn tay)',
-      prompt: 'Tự động điền khi chọn Giáo trình (P) + Hình thức (N) + Số buổi (W). Với môn khác có thể xổ xuống chọn trực tiếp.',
+      prompt: 'Tự động điền khi chọn Giáo trình (I) + Hình thức lớp (K) + Số buổi (T). Với môn khác có thể xổ xuống chọn trực tiếp.',
     },
-    { sqref: `S2:S${MAX_INPUT_ROW}`, formula1: `'DANH MỤC'!$G$2:$G$${1 + teacherNames.length}`, errorStyle: 'information' },
-    { sqref: `T2:T${MAX_INPUT_ROW}`, formula1: `'DANH MỤC'!$H$2:$H$${1 + studyDayChoices.length}`, errorStyle: 'information' },
     {
-      sqref: `W2:W${MAX_INPUT_ROW}`,
-      formula1: `'DANH MỤC'!$E$2:$E$${1 + sessionChoices.length}`,
+      sqref: `T5:T${MAX_INPUT_ROW}`,
+      formula1: `'NHẬP KHÓA HỌC'!$E$2:$E$${1 + sessionChoices.length}`,
       errorStyle: 'information',
-      promptTitle: 'Chọn Số buổi',
+      promptTitle: '3. Chọn Số buổi',
       prompt: "Khóa thường: Nhóm (8/12/24), Cá nhân & 2HV (12). LCM: Nhóm (57), 2HV & CN 45' (30).",
     },
   ];
@@ -1168,7 +1227,7 @@ export async function buildTemplateWorkbookBuffer() {
   return injectXlsxDropdowns(
     rawBuf,
     { 'xl/worksheets/sheet1.xml': dropdowns },
-    { 'xl/worksheets/sheet1.xml': { ySplit: 1, xSplit: 4 } }
+    { 'xl/worksheets/sheet1.xml': { ySplit: 4, xSplit: 3 } }
   );
 }
 
