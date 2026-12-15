@@ -929,7 +929,21 @@ test('Web Excel import template includes native Excel dropdowns, live formulas, 
       'python',
       [
         '-c',
-        `import json, openpyxl, sys
+        `import json, openpyxl, sys, zipfile, xml.etree.ElementTree as ET
+ECMA_ORDER = [
+  'sheetPr','dimension','sheetViews','sheetFormatPr','cols','sheetData','sheetCalcPr',
+  'sheetProtection','protectedRanges','scenarios','autoFilter','sortState','dataConsolidate',
+  'customSheetViews','mergeCells','phoneticPr','conditionalFormatting','dataValidations',
+  'hyperlinks','printOptions','pageMargins','pageSetup','headerFooter','rowBreaks','colBreaks',
+  'customProperties','cellWatches','ignoredErrors','smartTags','drawing','legacyDrawing','extLst'
+]
+with zipfile.ZipFile(sys.argv[1]) as zf:
+  for nm in sorted(zf.namelist()):
+    if nm.startswith('xl/worksheets/') and nm.endswith('.xml'):
+      root = ET.fromstring(zf.read(nm))
+      tags = [c.tag.split('}')[-1] for c in root]
+      idxs = [ECMA_ORDER.index(t) for t in tags]
+      assert idxs == sorted(idxs), f'Invalid ECMA-376 tag order in {nm}: {tags}'
 wb = openpyxl.load_workbook(sys.argv[1], data_only=False)
 ws = wb['DS HỌC VIÊN Full']
 dvs = [{'sqref': str(dv.sqref), 'formula1': dv.formula1, 'type': dv.type, 'showDropDown': dv.showDropDown} for dv in ws.data_validations.dataValidation]

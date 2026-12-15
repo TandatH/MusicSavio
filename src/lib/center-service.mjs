@@ -1212,7 +1212,7 @@ export async function buildTemplateWorkbookBuffer() {
       sqref: `R5:R${MAX_INPUT_ROW}`,
       formula1: `'KHÓA HỌC'!$B$2:$B$${courseLastRow}`,
       errorStyle: 'information',
-      promptTitle: 'Khóa học (Tự động hoặc chọn tay)',
+      promptTitle: 'Khóa học (Tự động / Chọn tay)',
       prompt: 'Tự động điền khi chọn Giáo trình (I) + Hình thức lớp (K) + Số buổi (T). Với môn khác có thể xổ xuống chọn trực tiếp.',
     },
     {
