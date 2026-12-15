@@ -35,7 +35,7 @@ import {
   isIndividualClassFormat,
   resolvePianoCourse,
 } from '../../lib/piano-curriculum.mjs';
-import { injectXlsxDropdowns } from '../../lib/xlsx-dropdowns.mjs';
+import { XLSX_STYLES, enhanceXlsxWorkbook } from '../../lib/xlsx-dropdowns.mjs';
 import { applyStudentFiltersAndSort, getPrimaryEnrollment } from './student-view.mjs';
 
 export {
@@ -1102,8 +1102,8 @@ export async function buildTemplateWorkbookBuffer() {
   const samplePrice = livePriceByName.get('sc1 & sc2_cn 30_12b') || 3060000;
 
   const hvRows = [
-    ['DANH SÁCH HỌC VIÊN 2026 - 2027'],
-    ['', '', 'Thông tin có thể thay đổi, chỉnh sửa — Chọn nút xổ xuống ở GIÁO TRÌNH (I) + HÌNH THỨC LỚP (K) + SỐ BUỔI (T) để tự nhảy TRÌNH ĐỘ, KHÓA HỌC & MỨC HP'],
+    ['DANH SÁCH HỌC VIÊN 2026 - 2027 — TRUNG TÂM ÂM NHẠC HAPPY DAYS'],
+    ['Hướng dẫn: Điền học viên từ dòng 5. Chọn 3 cột tô xanh (I: GIÁO TRÌNH • K: HÌNH THỨC LỚP • T: SỐ BUỔI) → tự động nhảy TRÌNH ĐỘ (J), KHÓA HỌC (R) & MỨC HP (U)!'],
     [],
     hvHeaders,
     [
@@ -1224,11 +1224,121 @@ export async function buildTemplateWorkbookBuffer() {
     },
   ];
 
-  return injectXlsxDropdowns(
-    rawBuf,
-    { 'xl/worksheets/sheet1.xml': dropdowns },
-    { 'xl/worksheets/sheet1.xml': { ySplit: 4, xSplit: 3 } }
-  );
+  const S = XLSX_STYLES;
+  const TEAL_HEADER_COLS = new Set([8, 9, 11, 20]);       // H: BỘ MÔN, I: GIÁO TRÌNH, K: HÌNH THỨC LỚP, T: SỐ BUỔI
+  const AMBER_HEADER_COLS = new Set([10, 18, 19, 21]);    // J: TRÌNH ĐỘ, R: KHÓA HỌC, S: MỨC HP/BUỔI, U: MỨC HP
+  const CENTER_COLS = new Set([1, 4, 5, 12, 13, 14, 16, 17, 22, 23, 24]);
+
+  const sheetConfigs = {
+    'xl/worksheets/sheet1.xml': {
+      validations: dropdowns,
+      freeze: { ySplit: 4, xSplit: 3 },
+      merges: ['A1:Z1', 'A2:Z2'],
+      ensureEmptyGrid: { fromRow: 1, toRow: MAX_INPUT_ROW, fromCol: 1, toCol: 26 },
+      rowHeights: (r) => (r === 1 ? 34 : r === 2 ? 24 : r === 3 ? 8 : r === 4 ? 34 : 24),
+      cellStyle: (r, c) => {
+        if (r === 1) return S.TITLE_BANNER;
+        if (r === 2) return S.SUBTITLE_BAR;
+        if (r === 3) return S.DEFAULT;
+        if (r === 4) {
+          if (TEAL_HEADER_COLS.has(c)) return S.HEADER_TEAL;
+          if (AMBER_HEADER_COLS.has(c)) return S.HEADER_AMBER;
+          return S.HEADER_INDIGO;
+        }
+        // Data rows 5..200
+        if (c === 9) return S.INPUT_LEFT;               // GIÁO TRÌNH (dropdown)
+        if (c === 8 || c === 11) return S.INPUT_CENTER; // BỘ MÔN, HÌNH THỨC LỚP (dropdown)
+        if (c === 20) return S.INPUT_BOLD_CENTER;       // SỐ BUỔI (dropdown)
+        if (c === 10) return S.AUTO_CENTER;             // TRÌNH ĐỘ (auto)
+        if (c === 18) return S.AUTO_BOLD_LEFT;          // KHÓA HỌC (auto)
+        if (c === 19) return S.AUTO_MONEY;              // MỨC HP/BUỔI (auto)
+        if (c === 21) return S.AUTO_MONEY_BOLD;         // MỨC HP (auto highlight)
+        const zebra = r % 2 === 0;
+        if (c === 3) return zebra ? S.ZEBRA_BOLD_LEFT : S.BODY_BOLD_LEFT;
+        if (c === 7) return zebra ? S.ZEBRA_PHONE : S.TEXT_PHONE;
+        if (c === 25) return zebra ? S.ZEBRA_MONEY : S.BODY_MONEY;
+        if (CENTER_COLS.has(c)) return zebra ? S.ZEBRA_CENTER : S.BODY_CENTER;
+        return zebra ? S.ZEBRA_LEFT : S.BODY_LEFT;
+      },
+    },
+    // Sheet 2: GIÁO TRÌNH
+    'xl/worksheets/sheet2.xml': {
+      freeze: { ySplit: 1 },
+      ensureEmptyGrid: { fromRow: 1, toRow: Math.max(2, currSheetRows.length), fromCol: 1, toCol: 9 },
+      rowHeights: (r) => (r === 1 ? 30 : 22),
+      cellStyle: (r, c) => {
+        if (r === 1) return S.HEADER_INDIGO;
+        const zebra = r % 2 === 1;
+        if (c === 1) return zebra ? S.ZEBRA_BOLD_LEFT : S.BODY_BOLD_LEFT;
+        if (c === 3 || c === 4) return zebra ? S.ZEBRA_MONEY : S.BODY_MONEY;
+        if (c === 2 || c === 5 || c === 6 || c === 7 || c === 8) return zebra ? S.ZEBRA_CENTER : S.BODY_CENTER;
+        return zebra ? S.ZEBRA_LEFT : S.BODY_LEFT;
+      },
+    },
+    // Sheet 3: NGÀY LỄ NGHỈ
+    'xl/worksheets/sheet3.xml': {
+      freeze: { ySplit: 1 },
+      ensureEmptyGrid: { fromRow: 1, toRow: Math.max(2, holidaySheetRows.length), fromCol: 1, toCol: 3 },
+      rowHeights: (r) => (r === 1 ? 30 : 22),
+      cellStyle: (r, c) => {
+        if (r === 1) return S.HEADER_INDIGO;
+        const zebra = r % 2 === 1;
+        if (c === 1 || c === 3) return zebra ? S.ZEBRA_CENTER : S.BODY_CENTER;
+        return zebra ? S.ZEBRA_BOLD_LEFT : S.BODY_BOLD_LEFT;
+      },
+    },
+    // Sheet 4: KHÓA HỌC
+    'xl/worksheets/sheet4.xml': {
+      freeze: { ySplit: 1 },
+      ensureEmptyGrid: { fromRow: 1, toRow: courseLastRow, fromCol: 1, toCol: 7 },
+      rowHeights: (r) => (r === 1 ? 30 : 22),
+      cellStyle: (r, c) => {
+        if (r === 1) return S.HEADER_INDIGO;
+        const zebra = r % 2 === 1;
+        if (c === 2) return zebra ? S.ZEBRA_BOLD_LEFT : S.BODY_BOLD_LEFT;
+        if (c === 4) return S.AUTO_MONEY_BOLD;
+        if (c === 7) return zebra ? S.ZEBRA_MONEY : S.BODY_MONEY;
+        if (c === 1 || c === 3 || c === 5 || c === 6) return zebra ? S.ZEBRA_CENTER : S.BODY_CENTER;
+        return zebra ? S.ZEBRA_LEFT : S.BODY_LEFT;
+      },
+    },
+    // Sheet 5: GIÁO VIÊN
+    'xl/worksheets/sheet5.xml': {
+      freeze: { ySplit: 1 },
+      ensureEmptyGrid: { fromRow: 1, toRow: teacherLastRow, fromCol: 1, toCol: 8 },
+      rowHeights: (r) => (r === 1 ? 30 : 22),
+      cellStyle: (r, c) => {
+        if (r === 1) return S.HEADER_INDIGO;
+        const zebra = r % 2 === 1;
+        if (c === 2) return zebra ? S.ZEBRA_BOLD_LEFT : S.BODY_BOLD_LEFT;
+        if (c === 4) return zebra ? S.ZEBRA_PHONE : S.TEXT_PHONE;
+        return zebra ? S.ZEBRA_LEFT : S.BODY_LEFT;
+      },
+    },
+    // Sheet 6: NHẬP KHÓA HỌC
+    'xl/worksheets/sheet6.xml': {
+      freeze: { ySplit: 1 },
+      ensureEmptyGrid: { fromRow: 1, toRow: refRows.length, fromCol: 1, toCol: 18 },
+      rowHeights: (r) => (r === 1 ? 30 : 21),
+      cellStyle: (r, c) => {
+        if (c === 11) return S.DEFAULT; // clean spacer column K
+        if (r === 1) {
+          if (c <= 10) return S.HEADER_TEAL;
+          return S.HEADER_AMBER;
+        }
+        const zebra = r % 2 === 1;
+        if (c === 13) return S.AUTO_BOLD_LEFT;
+        if (c === 17) return S.AUTO_MONEY_BOLD;
+        if (c === 18) return S.AUTO_MONEY;
+        if (c === 2 || c === 3 || c === 4 || c === 5 || c === 7 || c === 8 || c === 14 || c === 15 || c === 16) {
+          return zebra ? S.ZEBRA_CENTER : S.BODY_CENTER;
+        }
+        return zebra ? S.ZEBRA_LEFT : S.BODY_LEFT;
+      },
+    },
+  };
+
+  return enhanceXlsxWorkbook(rawBuf, sheetConfigs, { applyThemeStyles: true });
 }
 
 export async function buildPayrollWorkbookBuffer(monthYm, teacherId = null) {
