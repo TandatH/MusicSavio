@@ -158,13 +158,25 @@ function AdminContent() {
             ))}
           </div>
 
-          <h3 style={{ fontSize: 15, margin: '12px 0 8px' }}>Xuất &amp; Mẫu Import dữ liệu Excel</h3>
-          <div className="row-actions">
+          <h3 style={{ fontSize: 15, margin: '12px 0 8px' }}>Xuất dữ liệu Báo cáo</h3>
+          <div className="row-actions" style={{ marginBottom: 12 }}>
             <a className="btn btn-sm btn-primary" href="/api/export/xlsx"><Download size={15} /> Xuất báo cáo đẹp (.xlsx)</a>
-            <a className="btn btn-sm" href="/api/export/template"><Download size={15} /> Tải file mẫu Import (.xlsx)</a>
             <a className="btn btn-sm" href="/api/export/students"><Download size={15} /> CSV Học viên</a>
             <a className="btn btn-sm" href="/api/export/invoices"><Download size={15} /> CSV Học phí</a>
             <a className="btn btn-sm" href="/api/export/attendance"><Download size={15} /> CSV Điểm danh</a>
+          </div>
+
+          <h3 style={{ fontSize: 15, margin: '12px 0 6px' }}>Tải File mẫu Import tách riêng từng Module (.xlsx)</h3>
+          <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '0 0 8px' }}>
+            Mỗi module có file riêng 1 sheet gọn gàng, có ô chọn lịch ngày (dd/mm/yyyy) &amp; khung giờ chuẩn để không lỗi định dạng.
+          </p>
+          <div className="row-actions">
+            <a className="btn btn-sm" href="/api/export/template?module=students"><Download size={14} /> Mẫu Học viên</a>
+            <a className="btn btn-sm" href="/api/export/template?module=courses"><Download size={14} /> Mẫu Khóa học</a>
+            <a className="btn btn-sm" href="/api/export/template?module=teachers"><Download size={14} /> Mẫu Giáo viên</a>
+            <a className="btn btn-sm" href="/api/export/template?module=curriculums"><Download size={14} /> Mẫu Kho Giáo trình</a>
+            <a className="btn btn-sm" href="/api/export/template?module=holidays"><Download size={14} /> Mẫu Ngày lễ nghỉ</a>
+            <a className="btn btn-sm" href="/api/export/template?module=leads"><Download size={14} /> Mẫu Khách học thử</a>
           </div>
         </section>
       </div>

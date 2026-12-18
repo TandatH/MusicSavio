@@ -2,17 +2,21 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { ExternalLink, Link2 } from 'lucide-react';
+import { BellRing, ExternalLink, Link2 } from 'lucide-react';
 import { AppShell, apiJson, useApp } from '../../components/AppShell';
 import { AttendanceBadge, DeptBadge } from '../../components/UiPrimitives';
-import { ReceiptModal, copyToClipboard } from '../../components/CenterModals';
-import { buildFeeNoticeMessage, formatDateVN, formatMoney } from '../../lib/format';
+import { EnrollmentModal, FirstPackageRenewalModal, ReceiptModal } from '../../components/CenterModals';
+import { getRenewalStatusMeta } from '../../../lib/group-classes.mjs';
+import { formatDateVN, formatMoney } from '../../lib/format';
 
 function DashboardContent() {
   const { user, toast } = useApp();
   const isTeacher = user.role === 'teacher';
   const [data, setData] = useState(null);
   const [receiptInvoiceId, setReceiptInvoiceId] = useState(null);
+  const [renewalTarget, setRenewalTarget] = useState(null);
+  const [renewCourseTarget, setRenewCourseTarget] = useState(null);
+  const [showAllFirstPkg, setShowAllFirstPkg] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -42,9 +46,13 @@ function DashboardContent() {
     return <div className="boot-loader" style={{ minHeight: 260 }}><div className="spinner" /></div>;
   }
 
-  const { stats, expiringAlerts, todaySessions, lowStockCurriculums, financeSummary, subjectBreakdown, today } = data;
+  const { stats, expiringAlerts, firstPackageNotices = [], todaySessions, lowStockCurriculums, financeSummary, subjectBreakdown, today } = data;
   const maxSubj = Math.max(1, ...(subjectBreakdown || []).map((s) => s.count));
   const revTotal = Math.max(1, (financeSummary?.musicRev || 0) + (financeSummary?.otherRev || 0));
+  const visibleFirstPackages = showAllFirstPkg
+    ? firstPackageNotices
+    : firstPackageNotices.filter((e) => e.remaining_sessions <= 5 || Boolean(e.renewal_status)).slice(0, 8);
+  const displayFirstPackages = visibleFirstPackages.length > 0 ? visibleFirstPackages : firstPackageNotices.slice(0, 6);
 
   return (
     <>
@@ -233,7 +241,13 @@ function DashboardContent() {
                     <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                       <DeptBadge department={e.department} />
                       <strong>{e.student_name}</strong>
+                      {Number(e.package_no || 1) === 1 && <span className="badge badge-primary">Gói đầu</span>}
                       <span className="badge badge-danger">Còn {e.remaining_sessions} buổi</span>
+                      {!isTeacher && e.renewal_status && (
+                        <span className={`badge ${getRenewalStatusMeta(e.renewal_status).badgeClass}`}>
+                          {getRenewalStatusMeta(e.renewal_status).shortLabel}
+                        </span>
+                      )}
                       {e.days_left !== null && e.days_left < 0 && (
                         <span className="badge badge-warning">Quá ngày dự kiến</span>
                       )}
@@ -254,21 +268,9 @@ function DashboardContent() {
                       <button
                         type="button"
                         className="btn btn-sm btn-primary"
-                        onClick={() => {
-                          const msg = buildFeeNoticeMessage({
-                            studentName: e.student_name,
-                            parentName: e.parent_name,
-                            courseName: e.course_name,
-                            totalAmount: e.final_fee,
-                            paidAmount: 0,
-                            remainingSessions: e.remaining_sessions,
-                            expectedEndDate: e.expected_end_date,
-                            portalUrl: `${window.location.origin}/parent/${encodeURIComponent(e.portal_token)}`,
-                          });
-                          copyToClipboard(msg, toast, 'Đã sao chép tin nhắn nhắc gia hạn');
-                        }}
+                        onClick={() => setRenewalTarget(e)}
                       >
-                        Copy báo phí
+                        <BellRing size={13} /> {Number(e.package_no || 1) === 1 ? 'Báo gói đầu' : 'Báo gia hạn'}
                       </button>
                     )}
                   </div>
@@ -280,6 +282,67 @@ function DashboardContent() {
           </div>
         </section>
       </div>
+
+      {/* Dedicated First-Package Renewal Tracking card (non-teacher) */}
+      {!isTeacher && firstPackageNotices.length > 0 && (
+        <section className="card" style={{ marginTop: 18 }}>
+          <div className="card-header">
+            <div>
+              <h2 className="card-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <BellRing size={17} /> Báo Khóa học Gói đầu &amp; Theo dõi PH Gia hạn ({firstPackageNotices.length} HV)
+              </h2>
+              <span style={{ display: 'block', fontSize: 12.5, color: 'var(--text-muted)' }}>
+                Gửi thông báo tiến độ Gói đầu kèm Học phí dự kiến để Phụ huynh xác nhận có đăng ký gia hạn thêm hay không
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setShowAllFirstPkg((v) => !v)}
+            >
+              {showAllFirstPkg ? 'Thu gọn ưu tiên' : `Xem tất cả (${firstPackageNotices.length})`}
+            </button>
+          </div>
+          <div className="list-stack">
+            {displayFirstPackages.map((e) => {
+              const rMeta = getRenewalStatusMeta(e.renewal_status);
+              return (
+                <div key={`fp-${e.id}`} className="list-item">
+                  <div>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                      <span className="badge badge-primary">Gói đầu</span>
+                      <Link href={`/students/${e.student_id}`} style={{ fontWeight: 700 }}>{e.student_name}</Link>
+                      <span className={`badge ${e.remaining_sessions <= 3 ? 'badge-danger' : e.remaining_sessions <= 5 ? 'badge-warning' : 'badge-neutral'}`}>
+                        Còn {e.remaining_sessions}/{e.total_sessions}b
+                      </span>
+                      {Boolean(e.joined_existing_group) && <span className="badge badge-music">Vào ghép nhóm sau</span>}
+                      <span className={`badge ${rMeta.badgeClass}`}>{rMeta.shortLabel}</span>
+                    </div>
+                    <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 3 }}>
+                      {e.course_name} • PH: {e.parent_name || '—'} ({e.parent_phone || '—'}) • Bắt đầu {formatDateVN(e.start_date)} → KT dự kiến: <strong>{formatDateVN(e.expected_end_date)}</strong>
+                    </div>
+                    {e.renewal_note && (
+                      <div style={{ fontSize: 12, color: 'var(--primary)', marginTop: 2 }}>
+                        📝 {e.renewal_note}
+                      </div>
+                    )}
+                  </div>
+                  <div className="row-actions">
+                    <button type="button" className="btn btn-sm btn-primary" onClick={() => setRenewalTarget(e)}>
+                      <BellRing size={13} /> Báo gói đầu / Gia hạn
+                    </button>
+                    {e.renewal_status === 'renewed' && (
+                      <button type="button" className="btn btn-sm btn-success" onClick={() => setRenewCourseTarget(e)}>
+                        + Tạo gói tiếp theo
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Bottom financial/inventory row: hidden for teacher per requirement (không cần giáo trình / sắp hết kho) */}
       {!isTeacher && (
@@ -335,6 +398,21 @@ function DashboardContent() {
       )}
 
       <ReceiptModal invoiceId={receiptInvoiceId} onClose={() => setReceiptInvoiceId(null)} />
+      <FirstPackageRenewalModal
+        open={Boolean(renewalTarget)}
+        enrollment={renewalTarget}
+        onClose={() => setRenewalTarget(null)}
+        onSaved={load}
+        onOpenRenew={(enr) => setRenewCourseTarget(enr)}
+      />
+      <EnrollmentModal
+        open={Boolean(renewCourseTarget)}
+        studentId={renewCourseTarget?.student_id}
+        studentName={renewCourseTarget?.student_name}
+        presetEnrollment={renewCourseTarget}
+        onClose={() => setRenewCourseTarget(null)}
+        onSaved={load}
+      />
     </>
   );
 }

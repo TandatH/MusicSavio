@@ -1,11 +1,17 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Printer, Copy, Sparkles } from 'lucide-react';
+import { AlertTriangle, BellRing, CheckCircle2, Copy, Printer, RefreshCw, Sparkles, Users } from 'lucide-react';
 import { apiJson, useApp } from './AppShell';
 import { InvoiceBadge, ModalDialog } from './UiPrimitives';
-import { buildFeeNoticeMessage, formatDateVN, formatMoney, todayISO } from '../lib/format';
+import { buildFeeNoticeMessage, buildFirstPackageRenewalMessage, formatDateVN, formatMoney, formatStudyDays, todayISO } from '../lib/format';
 import { printElement } from '../lib/print';
+import {
+  buildActiveGroupClasses,
+  getRenewalStatusMeta,
+  isGroupClassFormat,
+  previewMidGroupJoinPlan,
+} from '../../lib/group-classes.mjs';
 import {
   CLASS_FORMATS,
   PIANO_CURRICULUMS,
@@ -102,9 +108,21 @@ export function StudentFormModal({ open, student, onClose, onSaved }) {
     discount_amount: 0,
     start_date: todayISO(),
     create_invoice: true,
+    joined_existing_group: false,
+    group_ref_start_date: '',
   });
+  const [groupJoinMode, setGroupJoinMode] = useState('new'); // 'new' | 'join_existing'
+  const [activeClasses, setActiveClasses] = useState([]);
+  const [selectedGroupKey, setSelectedGroupKey] = useState('');
   const [conflicts, setConflicts] = useState([]);
   const [autoNotice, setAutoNotice] = useState('');
+
+  useEffect(() => {
+    if (!open || isEdit) return;
+    apiJson('/api/enrollments?status=Đang%20học')
+      .then((res) => setActiveClasses(res.enrollments || []))
+      .catch(() => setActiveClasses([]));
+  }, [open, isEdit]);
 
   useEffect(() => {
     if (student) {
@@ -147,6 +165,8 @@ export function StudentFormModal({ open, student, onClose, onSaved }) {
         dbCourses: meta?.courses || [],
       });
       setAutoNotice('');
+      setGroupJoinMode('new');
+      setSelectedGroupKey('');
       setEnrForm({
         course_id: defaultResolved?.courseId ? String(defaultResolved.courseId) : '',
         course_name: defaultResolved?.courseName || 'SC1 & SC2_N_24b',
@@ -166,6 +186,8 @@ export function StudentFormModal({ open, student, onClose, onSaved }) {
         discount_amount: 0,
         start_date: today,
         create_invoice: true,
+        joined_existing_group: false,
+        group_ref_start_date: '',
       });
     }
   }, [student, open, meta]);
@@ -262,6 +284,50 @@ export function StudentFormModal({ open, student, onClose, onSaved }) {
     }));
   };
 
+  const runningGroups = buildActiveGroupClasses(activeClasses);
+  const selectedRunningGroup = runningGroups.find((g) => g.groupKey === selectedGroupKey) || null;
+  const studentIsGroup = isGroupClassFormat(enrForm.class_format);
+  const studentJoinPreview =
+    studentIsGroup && groupJoinMode === 'join_existing' && selectedRunningGroup
+      ? previewMidGroupJoinPlan({
+          groupStartDate: selectedRunningGroup.groupStartDate,
+          groupSessionsElapsed: selectedRunningGroup.groupSessionsElapsed,
+          studyDays: enrForm.study_days.join(','),
+          joinDate: enrForm.start_date,
+          totalSessions: enrForm.total_sessions,
+        })
+      : null;
+
+  const handleSelectRunningGroupForNewStudent = (gKey) => {
+    setSelectedGroupKey(gKey);
+    const grp = runningGroups.find((g) => g.groupKey === gKey);
+    if (!grp) {
+      setEnrForm((prev) => ({ ...prev, joined_existing_group: false, group_ref_start_date: '' }));
+      return;
+    }
+    const nextFmt = isGroupClassFormat(grp.class_format) ? grp.class_format : 'Nhóm';
+    const grpDays = String(grp.study_days || '2,4')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    setForm((prev) => ({ ...prev, branch_id: grp.branch_id || prev.branch_id }));
+    setEnrForm((prev) => ({
+      ...prev,
+      department: grp.department || 'Âm nhạc',
+      subject: grp.subject || prev.subject,
+      class_format: nextFmt,
+      teacher_id: grp.teacher_id ? String(grp.teacher_id) : prev.teacher_id,
+      study_days: grpDays.length ? grpDays : prev.study_days,
+      study_time: grp.study_time || prev.study_time,
+      room: grp.room || prev.room,
+      joined_existing_group: true,
+      group_ref_start_date: grp.groupStartDate || '',
+    }));
+    if (matchedStudentCurr) {
+      applyAutoCourseVars(matchedStudentCurr.name, nextFmt, enrForm.total_sessions);
+    }
+  };
+
   const finalFee = Math.max(0, (Number(enrForm.tuition_fee) || 0) - (Number(enrForm.discount_amount) || 0));
 
   const handleSubmit = async (e) => {
@@ -292,6 +358,8 @@ export function StudentFormModal({ open, student, onClose, onSaved }) {
                   fee_per_session: Number(enrForm.fee_per_session) || 0,
                   tuition_fee: Number(enrForm.tuition_fee) || 0,
                   discount_amount: Number(enrForm.discount_amount) || 0,
+                  joined_existing_group: Boolean(studentIsGroup && groupJoinMode === 'join_existing' && enrForm.joined_existing_group),
+                  group_ref_start_date: studentIsGroup && groupJoinMode === 'join_existing' ? enrForm.group_ref_start_date : '',
                 },
               }
             : {}),
@@ -539,6 +607,105 @@ export function StudentFormModal({ open, student, onClose, onSaved }) {
                   {autoNotice && <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>ℹ️ {autoNotice}</div>}
                 </div>
 
+                {/* Khối định nghĩa học viên nhóm: Mở nhóm mới vs Ghép xen vào nhóm đang học */}
+                {studentIsGroup && (
+                  <div
+                    className="field field-full"
+                    style={{
+                      padding: 12,
+                      borderRadius: 10,
+                      background: 'var(--bg-subtle)',
+                      border: '1px solid var(--border-color)',
+                      display: 'grid',
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                      <strong style={{ fontSize: 13, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <Users size={15} /> Xếp lớp Nhóm ({enrForm.class_format})
+                      </strong>
+                      <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                        Vào sau vẫn tính đủ gói {enrForm.total_sessions} buổi riêng của HV từ ngày vào
+                      </span>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 8 }}>
+                      {[
+                        ['new', 'Mở nhóm mới', 'Tạo nhóm mới bắt đầu từ ngày khai giảng'],
+                        ['join_existing', 'Ghép xen vào nhóm đang học', 'Nhóm đã học vài ngày — vẫn tính đủ số buổi riêng của HV tính lên từ ngày vào'],
+                      ].map(([mVal, mTitle, mDesc]) => {
+                        const active = groupJoinMode === mVal;
+                        return (
+                          <button
+                            key={mVal}
+                            type="button"
+                            onClick={() => {
+                              setGroupJoinMode(mVal);
+                              if (mVal === 'new') {
+                                setSelectedGroupKey('');
+                                setEnrForm((prev) => ({ ...prev, joined_existing_group: false, group_ref_start_date: '' }));
+                              }
+                            }}
+                            style={{
+                              textAlign: 'left',
+                              padding: '9px 11px',
+                              borderRadius: 9,
+                              border: active ? '2px solid var(--primary)' : '1px solid var(--border-strong)',
+                              background: active ? 'var(--primary-soft)' : 'var(--bg-surface)',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <div style={{ fontWeight: 700, fontSize: 12.5, color: active ? 'var(--primary)' : 'var(--text-primary)' }}>{mTitle}</div>
+                            <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>{mDesc}</div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {groupJoinMode === 'join_existing' && (
+                      <div style={{ display: 'grid', gap: 8 }}>
+                        <div className="field" style={{ margin: 0 }}>
+                          <label>Chọn nhóm đang chạy để ghép học viên vào *</label>
+                          <select
+                            className="select"
+                            value={selectedGroupKey}
+                            onChange={(e) => handleSelectRunningGroupForNewStudent(e.target.value)}
+                          >
+                            <option value="">-- Chọn nhóm đang học ({runningGroups.length} nhóm đang hoạt động) --</option>
+                            {runningGroups.map((g) => (
+                              <option key={g.groupKey} value={g.groupKey}>
+                                {g.class_format} {g.subject} • {formatStudyDays(g.study_days)} ({g.study_time}) • GV {g.teacher_name} {g.room ? `• ${g.room}` : ''} — {g.memberCount} HV (nhóm mở {formatDateVN(g.groupStartDate)}, đã học {g.groupSessionsElapsed}b)
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        {studentJoinPreview && selectedRunningGroup && (
+                          <div
+                            style={{
+                              padding: '10px 12px',
+                              borderRadius: 8,
+                              background: 'var(--bg-surface)',
+                              border: '1px solid var(--primary)',
+                              fontSize: 12.5,
+                              lineHeight: 1.55,
+                            }}
+                          >
+                            <div>
+                              <strong>Ghép vào nhóm:</strong> {selectedRunningGroup.class_format} {selectedRunningGroup.subject} • GV <strong>{selectedRunningGroup.teacher_name}</strong> • Lịch <strong>{formatStudyDays(selectedRunningGroup.study_days)} ({selectedRunningGroup.study_time})</strong>
+                            </div>
+                            <div style={{ color: 'var(--text-secondary)', marginTop: 2 }}>
+                              • Nhóm hiện có <strong>{selectedRunningGroup.memberCount} HV</strong>, đã bắt đầu từ <strong>{formatDateVN(selectedRunningGroup.groupStartDate)}</strong> (đã chạy <strong>{selectedRunningGroup.groupSessionsElapsed} buổi</strong>).
+                            </div>
+                            <div style={{ color: 'var(--primary)', fontWeight: 600, marginTop: 2 }}>
+                              ✓ Học viên mới vào ngày <strong>{formatDateVN(studentJoinPreview.startDate)}</strong> được tính đủ trọn <strong>Gói đầu {studentJoinPreview.totalSessions} buổi</strong> tính lên từ ngày vào → Dự kiến kết thúc gói đầu: <strong>{formatDateVN(studentJoinPreview.expectedEndDate)}</strong>.
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {!matchedStudentCurr && (
                   <>
                     <div className="field field-full">
@@ -681,19 +848,21 @@ export function StudentFormModal({ open, student, onClose, onSaved }) {
                   </label>
                 </div>
 
-                {conflicts.length > 0 && (
+                {conflicts.filter((c) => !(studentIsGroup && groupJoinMode === 'join_existing' && isGroupClassFormat(c.class_format))).length > 0 && (
                   <div className="field field-full">
                     <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--warning-bg)', color: 'var(--warning-fg)', fontSize: 13 }}>
                       <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                        <AlertTriangle size={15} /> Phát hiện trùng lịch ({conflicts.length}):
+                        <AlertTriangle size={15} /> Phát hiện trùng lịch:
                       </strong>
-                      {conflicts.map((c) => (
-                        <div key={c.enrollment_id}>
-                          • {c.student_name} ({c.course_name} - {c.class_format}, {c.study_time})
-                          {c.sameTeacher ? ' [Cùng GV]' : ''}
-                          {c.sameRoom ? ' [Cùng Phòng]' : ''}
-                        </div>
-                      ))}
+                      {conflicts
+                        .filter((c) => !(studentIsGroup && groupJoinMode === 'join_existing' && isGroupClassFormat(c.class_format)))
+                        .map((c) => (
+                          <div key={c.enrollment_id}>
+                            • {c.student_name} ({c.course_name} - {c.class_format}, {c.study_time})
+                            {c.sameTeacher ? ' [Cùng GV]' : ''}
+                            {c.sameRoom ? ' [Cùng Phòng]' : ''}
+                          </div>
+                        ))}
                     </div>
                   </div>
                 )}
@@ -724,9 +893,10 @@ const WEEKDAYS = [
 export function EnrollmentModal({ open, studentId, studentName, presetEnrollment = null, onClose, onSaved }) {
   const { user, meta, toast } = useApp();
   const fixedDept = user?.role !== 'admin' && user?.department_scope && user.department_scope !== 'all' ? user.department_scope : '';
-  const [enrollMode, setEnrollMode] = useState('full'); // 'full' | 'mid_remaining' | 'mid_rolling'
+  const [enrollMode, setEnrollMode] = useState('full'); // 'full' | 'join_group' | 'custom_sessions'
   const [activeClasses, setActiveClasses] = useState([]);
-  const [joinEnrollmentId, setJoinEnrollmentId] = useState('');
+  const [selectedGroupKey, setSelectedGroupKey] = useState('');
+  const [groupRefStartDate, setGroupRefStartDate] = useState('');
   const [courseId, setCourseId] = useState('');
   const [courseNameManual, setCourseNameManual] = useState('');
   const [department, setDepartment] = useState(fixedDept || 'Âm nhạc');
@@ -773,7 +943,7 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
 
     const notes = [];
     if (resolved.formatAutoAdjusted) notes.push(`tự chuyển hình thức sang ${resolved.classFormat}`);
-    if (resolved.sessionsAutoAdjusted && modeOverride !== 'mid_remaining') notes.push(`tự chọn gói ${resolved.sessionsCount} buổi`);
+    if (resolved.sessionsAutoAdjusted && modeOverride !== 'custom_sessions') notes.push(`tự chọn gói ${resolved.sessionsCount} buổi`);
     setAutoNotice(notes.length ? `Phù hợp trình độ ${resolved.level}: đã ${notes.join(' & ')}.` : '');
 
     setCurriculumName(resolved.curriculumName);
@@ -785,14 +955,15 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
     setCourseNameManual(resolved.courseName);
     setFeePerSession(resolved.feePerSession);
 
-    if (modeOverride === 'mid_remaining') {
+    if (modeOverride === 'custom_sessions') {
       const rem = Math.max(1, Number(nextSess) || totalSessions || 1);
       setIsCustom(true);
       setTotalSessions(rem);
       setTuitionFee(rem * resolved.feePerSession);
     } else {
+      setIsCustom(false);
       setTotalSessions(resolved.sessionsCount);
-      setTuitionFee(isCustom ? resolved.sessionsCount * resolved.feePerSession : resolved.tuitionFee);
+      setTuitionFee(resolved.tuitionFee);
     }
   };
 
@@ -800,7 +971,8 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
     if (!open) return;
     if (presetEnrollment) {
       setEnrollMode('full');
-      setJoinEnrollmentId('');
+      setSelectedGroupKey('');
+      setGroupRefStartDate('');
       const normFmt = normalizeClassFormat(presetEnrollment.class_format || 'Nhóm', presetEnrollment.level || '');
       const resolved = resolvePianoCourse({
         curriculumName: presetEnrollment.curriculum_name || '',
@@ -848,7 +1020,8 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
 
     // Default fresh enrollment: HP 1A + Nhóm + 24b -> SC1 & SC2_N_24b (3,500,000đ)
     setEnrollMode('full');
-    setJoinEnrollmentId('');
+    setSelectedGroupKey('');
+    setGroupRefStartDate('');
     setIsCustom(false);
     setDiscountAmount(0);
     setStartDate(todayISO());
@@ -881,25 +1054,27 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
       .catch(() => setConflicts([]));
   }, [open, studentId, teacherId, room, days, studyTime]);
 
+  const runningGroups = buildActiveGroupClasses(activeClasses);
+  const selectedGroup = runningGroups.find((g) => g.groupKey === selectedGroupKey) || null;
+
   const applyMode = (nextMode) => {
     setEnrollMode(nextMode);
-    if (nextMode === 'mid_remaining') {
+    if (nextMode === 'custom_sessions') {
       setIsCustom(true);
-      const joined = activeClasses.find((x) => String(x.id) === joinEnrollmentId);
-      const sess = joined ? Math.max(1, joined.remaining_sessions) : totalSessions;
-      setTotalSessions(sess);
-      setTuitionFee(sess * Number(feePerSession));
-    } else if (nextMode === 'mid_rolling') {
+      setTuitionFee(Math.max(1, Number(totalSessions) || 1) * Number(feePerSession));
+    } else if (nextMode === 'join_group') {
       setIsCustom(false);
-      const joined = activeClasses.find((x) => String(x.id) === joinEnrollmentId);
-      const course = (meta?.courses || []).find((x) => String(x.id) === (joined?.course_id ? String(joined.course_id) : courseId));
-      if (course) {
-        setTotalSessions(course.sessions_count);
-        setTuitionFee(course.price);
+      // Keep student's own full package sessions & tuition; ensure group format
+      const targetFmt = isGroupClassFormat(classFormat) ? classFormat : 'Nhóm';
+      if (matchedCurr) {
+        applyAutoVars(matchedCurr.name, targetFmt, totalSessions, 'join_group');
+      } else {
+        setClassFormat(targetFmt);
       }
     } else {
       setIsCustom(false);
-      setJoinEnrollmentId('');
+      setSelectedGroupKey('');
+      setGroupRefStartDate('');
       const course = (meta?.courses || []).find((x) => String(x.id) === courseId);
       if (course) {
         setTotalSessions(course.sessions_count);
@@ -908,34 +1083,39 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
     }
   };
 
-  const handleJoinClass = (enrIdStr) => {
-    setJoinEnrollmentId(enrIdStr);
-    const enr = activeClasses.find((x) => String(x.id) === enrIdStr);
-    if (!enr) return;
-    setCourseId(enr.course_id ? String(enr.course_id) : '');
-    setCourseNameManual(enr.course_name || '');
-    setDepartment(enr.department);
-    setSubject(enr.subject);
-    setClassFormat(enr.class_format?.startsWith('Cá nhân') ? '2HV' : enr.class_format);
-    setLevel(enr.level || '');
-    setCurriculumName(enr.curriculum_name || '');
-    setTeacherId(enr.teacher_id ? String(enr.teacher_id) : '');
-    setDays(String(enr.study_days || '2,4').split(',').map((s) => s.trim()).filter(Boolean));
-    setStudyTime(enr.study_time || '17:00-18:00');
-    setRoom(enr.room || 'Phòng Piano 1');
-    setBranchId(enr.branch_id || 1);
+  const handleJoinRunningGroup = (gKey) => {
+    setSelectedGroupKey(gKey);
+    const grp = runningGroups.find((g) => g.groupKey === gKey);
+    if (!grp) {
+      setGroupRefStartDate('');
+      return;
+    }
+    const targetFmt = isGroupClassFormat(grp.class_format) ? grp.class_format : 'Nhóm';
+    setDepartment(grp.department || 'Âm nhạc');
+    setSubject(grp.subject || 'Piano');
+    setClassFormat(targetFmt);
+    setTeacherId(grp.teacher_id ? String(grp.teacher_id) : '');
+    setDays(String(grp.study_days || '2,4').split(',').map((s) => s.trim()).filter(Boolean));
+    setStudyTime(grp.study_time || '17:00-18:00');
+    setRoom(grp.room || 'Phòng Piano 1');
+    setBranchId(grp.branch_id || 1);
+    setGroupRefStartDate(grp.groupStartDate || '');
 
-    const per = enr.fee_per_session || Math.round((enr.tuition_fee || 0) / Math.max(1, enr.total_sessions));
-    setFeePerSession(per);
-    if (enrollMode === 'mid_remaining') {
-      const rem = Math.max(1, enr.remaining_sessions);
-      setIsCustom(true);
-      setTotalSessions(rem);
-      setTuitionFee(rem * per);
-    } else {
-      setIsCustom(false);
-      setTotalSessions(enr.total_sessions);
-      setTuitionFee(enr.tuition_fee || enr.total_sessions * per);
+    // Keep the student's OWN package sessions (NOT the group's remaining sessions!)
+    if (matchedCurr) {
+      applyAutoVars(matchedCurr.name, targetFmt, totalSessions, enrollMode);
+    } else if (grp.course_id && !courseId) {
+      const c = (meta?.courses || []).find((x) => Number(x.id) === Number(grp.course_id));
+      if (c) {
+        setCourseId(String(c.id));
+        setCourseNameManual(c.name);
+        const per = Math.round(c.price / Math.max(1, c.sessions_count));
+        setFeePerSession(per);
+        if (enrollMode !== 'custom_sessions') {
+          setTotalSessions(c.sessions_count);
+          setTuitionFee(c.price);
+        }
+      }
     }
   };
 
@@ -953,7 +1133,7 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
     setLevel(c.level || '');
     const per = Math.round(c.price / Math.max(1, c.sessions_count));
     setFeePerSession(per);
-    if (enrollMode === 'mid_remaining') {
+    if (enrollMode === 'custom_sessions') {
       setIsCustom(true);
       setTuitionFee(Number(totalSessions) * per);
     } else {
@@ -973,8 +1153,19 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
   const allowedSessions = matchedCurr
     ? getAllowedSessionsForSelection(matchedCurr.name, classFormat)
     : [8, 12, 24, 30, 57];
-  const computedTuition = isCustom || enrollMode === 'mid_remaining' ? Number(totalSessions) * Number(feePerSession) : Number(tuitionFee);
+  const computedTuition = isCustom || enrollMode === 'custom_sessions' ? Number(totalSessions) * Number(feePerSession) : Number(tuitionFee);
   const finalAmount = Math.max(0, computedTuition - (Number(discountAmount) || 0));
+
+  const joinPlanPreview =
+    enrollMode === 'join_group' && selectedGroup
+      ? previewMidGroupJoinPlan({
+          groupStartDate: selectedGroup.groupStartDate,
+          groupSessionsElapsed: selectedGroup.groupSessionsElapsed,
+          studyDays: days.join(','),
+          joinDate: startDate,
+          totalSessions,
+        })
+      : null;
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -985,10 +1176,8 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
     const course = (meta?.courses || []).find((x) => String(x.id) === courseId);
     const baseName = courseNameManual.trim() || (course ? course.name : `${subject} ${classFormat} ${totalSessions}b`);
     const courseName =
-      enrollMode === 'mid_remaining'
-        ? `${baseName} (Vào giữa khóa - ${totalSessions}b)`
-        : enrollMode === 'mid_rolling'
-        ? `${baseName} (Nối tiếp ${totalSessions}b)`
+      enrollMode === 'custom_sessions' && isCustom
+        ? `${baseName} (Gói lẻ ${totalSessions}b)`
         : baseName;
 
     try {
@@ -1004,7 +1193,7 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
           level,
           curriculum_name: curriculumName,
           teacher_id: teacherId || null,
-          is_custom_sessions: isCustom || enrollMode === 'mid_remaining',
+          is_custom_sessions: isCustom || enrollMode === 'custom_sessions',
           total_sessions: Number(totalSessions),
           fee_per_session: Number(feePerSession),
           tuition_fee: computedTuition,
@@ -1014,10 +1203,14 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
           start_date: startDate,
           branch_id: Number(branchId),
           room,
+          joined_existing_group: enrollMode === 'join_group' && Boolean(selectedGroupKey),
+          group_ref_start_date: enrollMode === 'join_group' ? groupRefStartDate : '',
+          renew_from_enrollment_id: presetEnrollment?.id || null,
           create_invoice: createInvoice,
         },
       });
-      toast(`Đăng ký thành công ${courseName} (${formatMoney(res.final_fee)})! Dự kiến KT: ${formatDateVN(res.expected_end_date)}`, 'success');
+      const pkgText = res.package_no === 1 ? 'Gói đầu' : `Gói ${res.package_no}`;
+      toast(`Đăng ký thành công ${pkgText} — ${courseName} (${formatMoney(res.final_fee)})! Dự kiến KT: ${formatDateVN(res.expected_end_date)}`, 'success');
       onClose();
       onSaved?.();
     } catch (err) {
@@ -1028,16 +1221,16 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
   const isGroupJoin = classFormat === 'Nhóm' || classFormat === '2HV';
 
   return (
-    <ModalDialog open={open} title={`Đăng ký khóa học — ${studentName}`} onClose={onClose} maxWidth={820}>
+    <ModalDialog open={open} title={presetEnrollment ? `Gia hạn khóa học — ${studentName}` : `Đăng ký khóa học — ${studentName}`} onClose={onClose} maxWidth={820}>
       <form onSubmit={handleSubmit} className="form-grid">
-        {/* Explicit 3-mode selector for new vs mid-course enrollment */}
+        {/* 3-mode selector: Full new course | Join existing running group (full student sessions) | Custom sessions */}
         <div className="field field-full">
           <label>Hình thức đăng ký khóa học</label>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: 8 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(195px, 1fr))', gap: 8 }}>
             {[
-              ['full', 'Khóa mới trọn gói', 'Học đủ số buổi chuẩn từ đầu khóa'],
-              ['mid_remaining', 'Vào giữa khóa (Cách 1)', 'Đóng buổi lẻ còn lại, kết thúc cùng lớp'],
-              ['mid_rolling', 'Vào giữa khóa (Cách 2)', 'Đóng trọn gói từ ngày vào, học nối tiếp'],
+              ['full', 'Khóa mới trọn gói', 'Mở lớp/nhóm mới hoặc cá nhân, tính đủ số buổi từ đầu'],
+              ['join_group', 'Ghép xen vào nhóm đang học', 'Nhóm đã học vài ngày — tính đủ số buổi riêng của HV tính lên từ ngày vào'],
+              ['custom_sessions', 'Buổi lẻ tùy chỉnh', 'Tự nhập số buổi lẻ theo thỏa thuận (đơn giá × số buổi)'],
             ].map(([modeVal, title, desc]) => {
               const active = enrollMode === modeVal;
               return (
@@ -1062,22 +1255,49 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
           </div>
         </div>
 
-        {(enrollMode === 'mid_remaining' || enrollMode === 'mid_rolling') && (
-          <div className="field field-full" style={{ padding: 12, borderRadius: 10, background: 'var(--bg-subtle)' }}>
-            <label>Ghép vào lớp / ca học đang diễn ra (tự điền lịch, GV, phòng &amp; số buổi)</label>
-            <select className="select" value={joinEnrollmentId} onChange={(e) => handleJoinClass(e.target.value)}>
-              <option value="">-- Chọn học viên / lớp đang chạy để ghép chung ca --</option>
-              {activeClasses.map((e) => (
-                <option key={e.id} value={e.id}>
-                  {e.course_name} • {e.student_name} • GV {e.teacher_name || '—'} ({e.study_time}) — Còn {e.remaining_sessions}/{e.total_sessions}b
+        {(enrollMode === 'join_group' || enrollMode === 'custom_sessions') && (
+          <div className="field field-full" style={{ padding: 12, borderRadius: 10, background: 'var(--bg-subtle)', display: 'grid', gap: 8 }}>
+            <label>
+              {enrollMode === 'join_group'
+                ? 'Chọn nhóm đang học để ghép học viên vào (tự điền GV, thứ, giờ & phòng học)'
+                : 'Ghép chung ca nhóm đang chạy (tùy chọn — bỏ trống nếu xếp lịch riêng)'}
+            </label>
+            <select className="select" value={selectedGroupKey} onChange={(e) => handleJoinRunningGroup(e.target.value)}>
+              <option value="">-- Chọn nhóm đang hoạt động ({runningGroups.length} nhóm) --</option>
+              {runningGroups.map((g) => (
+                <option key={g.groupKey} value={g.groupKey}>
+                  {g.class_format} {g.subject} • {formatStudyDays(g.study_days)} ({g.study_time}) • GV {g.teacher_name} {g.room ? `• ${g.room}` : ''} — {g.memberCount} HV (nhóm mở {formatDateVN(g.groupStartDate)}, đã học {g.groupSessionsElapsed}b)
                 </option>
               ))}
             </select>
-            <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 5 }}>
-              {enrollMode === 'mid_remaining'
-                ? 'Cách 1: Hệ thống tự lấy số buổi còn lại của lớp (ví dụ còn 10b), tính HP = 10 × đơn giá/buổi và kết thúc cùng đợt lớp.'
-                : 'Cách 2: Giữ nguyên trọn gói (ví dụ 12b) tính từ ngày học sinh vào học, tự dời ngày kết thúc thêm đủ số buổi.'}
-            </div>
+            {joinPlanPreview && selectedGroup ? (
+              <div
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 8,
+                  background: 'var(--bg-surface)',
+                  border: '1px solid var(--primary)',
+                  fontSize: 12.5,
+                  lineHeight: 1.55,
+                }}
+              >
+                <div>
+                  <strong>Đang ghép vào:</strong> {selectedGroup.class_format} {selectedGroup.subject} • GV <strong>{selectedGroup.teacher_name}</strong> • {formatStudyDays(selectedGroup.study_days)} ({selectedGroup.study_time})
+                </div>
+                <div style={{ color: 'var(--text-secondary)', marginTop: 2 }}>
+                  • Nhóm hiện có <strong>{selectedGroup.memberCount} HV</strong> ({selectedGroup.members.map((m) => `${m.student_name}: ${m.used_sessions}/${m.total_sessions}b`).join(', ')}) — Nhóm mở từ <strong>{formatDateVN(selectedGroup.groupStartDate)}</strong>.
+                </div>
+                <div style={{ color: 'var(--primary)', fontWeight: 600, marginTop: 2 }}>
+                  ✓ Mặc dù vào sau, HV vẫn được tính đủ <strong>{joinPlanPreview.totalSessions} buổi riêng</strong> bắt đầu từ <strong>{formatDateVN(joinPlanPreview.startDate)}</strong> → Dự kiến hoàn thành: <strong>{formatDateVN(joinPlanPreview.expectedEndDate)}</strong>.
+                </div>
+              </div>
+            ) : (
+              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                {enrollMode === 'join_group'
+                  ? 'Khi ghép vào nhóm đã học vài ngày, học viên mới tự kế thừa GV/lịch/phòng của nhóm nhưng số buổi (8/12/24b...) và ngày kết thúc vẫn được tính đủ theo đúng gói riêng của học viên tính lên từ ngày vào.'
+                  : 'Chế độ buổi lẻ: tính Học phí = Số buổi tùy chỉnh × Đơn giá/buổi.'}
+              </div>
+            )}
           </div>
         )}
 
@@ -1147,7 +1367,7 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
 
             <div className="field" style={{ margin: 0 }}>
               <label>3. Số buổi *</label>
-              {matchedCurr && !isCustom && enrollMode !== 'mid_remaining' ? (
+              {matchedCurr && !isCustom && enrollMode !== 'custom_sessions' ? (
                 <select
                   className="select"
                   value={allowedSessions.includes(Number(totalSessions)) ? String(totalSessions) : String(allowedSessions[0])}
@@ -1166,7 +1386,7 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
                   onChange={(e) => {
                     const v = Number(e.target.value) || 1;
                     setTotalSessions(v);
-                    if (isCustom || enrollMode === 'mid_remaining') setTuitionFee(v * Number(feePerSession));
+                    if (isCustom || enrollMode === 'custom_sessions') setTuitionFee(v * Number(feePerSession));
                   }}
                 />
               )}
@@ -1265,7 +1485,7 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
             onChange={(e) => {
               const v = Number(e.target.value) || 0;
               setFeePerSession(v);
-              if (isCustom || enrollMode === 'mid_remaining') setTuitionFee(Number(totalSessions) * v);
+              if (isCustom || enrollMode === 'custom_sessions') setTuitionFee(Number(totalSessions) * v);
             }}
           />
         </div>
@@ -1803,6 +2023,379 @@ export function EditEnrollmentModal({ enrollment, onClose, onSaved }) {
           <button type="submit" className="btn btn-primary">Lưu thay đổi</button>
         </div>
       </form>
+    </ModalDialog>
+  );
+}
+
+export function FirstPackageRenewalModal({
+  open,
+  enrollment,
+  student,
+  onClose,
+  onSaved,
+  onOpenRenew,
+}) {
+  const { meta, toast } = useApp();
+  const [nextCurriculum, setNextCurriculum] = useState('');
+  const [nextFormat, setNextFormat] = useState('Nhóm');
+  const [nextSessions, setNextSessions] = useState(24);
+  const [nextCourseName, setNextCourseName] = useState('');
+  const [nextFee, setNextFee] = useState(0);
+  const [renewalStatus, setRenewalStatus] = useState('');
+  const [renewalNote, setRenewalNote] = useState('');
+  const [customMsg, setCustomMsg] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const studentName = student?.full_name || enrollment?.student_name || '';
+  const parentName = student?.parent_name || enrollment?.parent_name || '';
+  const parentPhone = student?.parent_phone || enrollment?.parent_phone || '';
+  const portalToken = student?.portal_token || enrollment?.portal_token || '';
+  const portalUrl =
+    typeof window !== 'undefined' && portalToken
+      ? `${window.location.origin}/parent/${encodeURIComponent(portalToken)}`
+      : '';
+
+  const rebuildMessage = (opts = {}) => {
+    if (!enrollment) return '';
+    return buildFirstPackageRenewalMessage({
+      studentName,
+      parentName,
+      courseName: enrollment.course_name,
+      packageNo: enrollment.package_no || 1,
+      usedSessions: enrollment.used_sessions || 0,
+      totalSessions: enrollment.total_sessions || 0,
+      remainingSessions: enrollment.remaining_sessions || 0,
+      startDate: enrollment.start_date || '',
+      expectedEndDate: enrollment.expected_end_date || '',
+      joinedExistingGroup: Boolean(enrollment.joined_existing_group),
+      groupRefStartDate: enrollment.group_ref_start_date || '',
+      currentBalance: Number(enrollment.invoice_balance || 0),
+      nextCourseName: opts.nextCourseName ?? nextCourseName,
+      nextSessions: opts.nextSessions ?? nextSessions,
+      nextFee: opts.nextFee ?? nextFee,
+      portalUrl,
+    });
+  };
+
+  useEffect(() => {
+    if (!open || !enrollment) return;
+    const normFmt = normalizeClassFormat(enrollment.class_format || 'Nhóm', enrollment.level || '');
+    const resolved = resolvePianoCourse({
+      curriculumName: enrollment.curriculum_name || '',
+      classFormat: normFmt,
+      sessionsCount: enrollment.total_sessions || 12,
+      fallbackLevel: enrollment.level || '',
+      dbCourses: meta?.courses || [],
+    });
+    const initCurr = resolved?.curriculumName || enrollment.curriculum_name || '';
+    const initFmt = resolved?.classFormat || normFmt;
+    const initSess = resolved?.sessionsCount || enrollment.total_sessions || 12;
+    const initCourse = resolved?.courseName || enrollment.course_name || '';
+    const initFee = resolved?.tuitionFee || Number(enrollment.final_fee || enrollment.tuition_fee || 0);
+
+    setNextCurriculum(initCurr);
+    setNextFormat(initFmt);
+    setNextSessions(initSess);
+    setNextCourseName(initCourse);
+    setNextFee(initFee);
+    setRenewalStatus(enrollment.renewal_status || '');
+    setRenewalNote(enrollment.renewal_note || '');
+    setCustomMsg(
+      buildFirstPackageRenewalMessage({
+        studentName,
+        parentName,
+        courseName: enrollment.course_name,
+        packageNo: enrollment.package_no || 1,
+        usedSessions: enrollment.used_sessions || 0,
+        totalSessions: enrollment.total_sessions || 0,
+        remainingSessions: enrollment.remaining_sessions || 0,
+        startDate: enrollment.start_date || '',
+        expectedEndDate: enrollment.expected_end_date || '',
+        joinedExistingGroup: Boolean(enrollment.joined_existing_group),
+        groupRefStartDate: enrollment.group_ref_start_date || '',
+        currentBalance: Number(enrollment.invoice_balance || 0),
+        nextCourseName: initCourse,
+        nextSessions: initSess,
+        nextFee: initFee,
+        portalUrl,
+      })
+    );
+  }, [open, enrollment, meta, studentName, parentName, portalUrl]);
+
+  if (!open || !enrollment) return null;
+
+  const matchedNextCurr = findCurriculumInfo(nextCurriculum);
+  const allowedNextFormats = matchedNextCurr
+    ? getAllowedFormatsForCurriculum(matchedNextCurr.name)
+    : CLASS_FORMATS.map((f) => f.value);
+  const allowedNextSessions = matchedNextCurr
+    ? getAllowedSessionsForSelection(matchedNextCurr.name, nextFormat)
+    : [8, 12, 24, 30, 57];
+
+  const applyNextPackageVars = (cName, fmt, sess) => {
+    const resolved = resolvePianoCourse({
+      curriculumName: cName,
+      classFormat: fmt,
+      sessionsCount: Number(sess) || 12,
+      dbCourses: meta?.courses || [],
+    });
+    const finalCurr = resolved?.curriculumName || cName;
+    const finalFmt = resolved?.classFormat || fmt;
+    const finalSess = resolved?.sessionsCount || Number(sess) || 12;
+    const finalCourse = resolved?.courseName || enrollment.course_name;
+    const finalFee = resolved?.tuitionFee || Number(enrollment.final_fee || 0);
+
+    setNextCurriculum(finalCurr);
+    setNextFormat(finalFmt);
+    setNextSessions(finalSess);
+    setNextCourseName(finalCourse);
+    setNextFee(finalFee);
+    setCustomMsg(
+      rebuildMessage({
+        nextCourseName: finalCourse,
+        nextSessions: finalSess,
+        nextFee: finalFee,
+      })
+    );
+  };
+
+  const saveStatus = async (statusOverride = renewalStatus, noteOverride = renewalNote, toastText = 'Đã cập nhật trạng thái báo gói đầu / gia hạn') => {
+    setSaving(true);
+    try {
+      await apiJson(`/api/enrollments/${enrollment.id}/renewal`, {
+        method: 'PATCH',
+        body: {
+          renewal_status: statusOverride,
+          renewal_note: noteOverride,
+        },
+      });
+      setRenewalStatus(statusOverride);
+      setRenewalNote(noteOverride);
+      toast(toastText, 'success');
+      onSaved?.();
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const copyAndMarkNotified = async () => {
+    copyToClipboard(customMsg, toast, 'Đã sao chép tin nhắn báo khóa học gói đầu');
+    const autoNote = renewalNote.trim()
+      ? renewalNote.trim()
+      : `Đã báo gói tiếp theo: ${nextCourseName} (${nextSessions}b — ${formatMoney(nextFee)})`;
+    await saveStatus('notified', autoNote, 'Đã sao chép tin nhắn & đánh dấu Đã báo PH');
+  };
+
+  const pkgNo = Number(enrollment.package_no || 1);
+  const statusMeta = getRenewalStatusMeta(renewalStatus);
+
+  return (
+    <ModalDialog
+      open={open}
+      title={`${pkgNo === 1 ? 'Báo Khóa học Gói đầu' : `Báo Khóa học Gói ${pkgNo}`} & Hỏi Gia hạn — ${studentName}`}
+      onClose={onClose}
+      maxWidth={760}
+    >
+      <div className="form-grid">
+        {/* Summary banner */}
+        <div
+          className="field field-full"
+          style={{
+            padding: 12,
+            borderRadius: 10,
+            background: 'var(--bg-subtle)',
+            border: '1px solid var(--border-color)',
+            display: 'grid',
+            gap: 6,
+            fontSize: 13,
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+              <span className="badge badge-primary">{pkgNo === 1 ? 'Gói đầu (Gói 1)' : `Gói ${pkgNo}`}</span>
+              <strong>{enrollment.course_name}</strong>
+              <span className="badge badge-neutral">{enrollment.class_format}</span>
+              {Boolean(enrollment.joined_existing_group) && (
+                <span className="badge badge-music">Vào ghép nhóm sau</span>
+              )}
+            </div>
+            <span className={`badge ${statusMeta.badgeClass}`}>{statusMeta.label}</span>
+          </div>
+          <div style={{ color: 'var(--text-secondary)' }}>
+            Phụ huynh: <strong>{parentName || '—'}</strong> ({parentPhone || '—'}) • Lịch: {formatStudyDays(enrollment.study_days)} ({enrollment.study_time})
+          </div>
+          <div>
+            Tiến độ riêng của bé: <strong>Đã học {enrollment.used_sessions || 0}/{enrollment.total_sessions} buổi</strong> • Còn{' '}
+            <strong style={{ color: Number(enrollment.remaining_sessions) <= 3 ? 'var(--danger-fg)' : 'var(--primary)' }}>
+              {enrollment.remaining_sessions} buổi
+            </strong>{' '}
+            • Bắt đầu: {formatDateVN(enrollment.start_date)} → Dự kiến kết thúc gói: <strong>{formatDateVN(enrollment.expected_end_date)}</strong>
+          </div>
+          {Boolean(enrollment.joined_existing_group) && enrollment.group_ref_start_date && (
+            <div style={{ fontSize: 12, color: 'var(--primary)' }}>
+              ℹ️ Bé ghép xen vào nhóm mở từ {formatDateVN(enrollment.group_ref_start_date)}, bắt đầu học từ {formatDateVN(enrollment.start_date)} và được tính đủ {enrollment.total_sessions} buổi riêng.
+            </div>
+          )}
+        </div>
+
+        {/* Next package tuition proposal */}
+        <div
+          className="field field-full"
+          style={{
+            padding: 12,
+            borderRadius: 10,
+            background: 'var(--primary-soft)',
+            border: '1px solid var(--border-strong)',
+            display: 'grid',
+            gap: 10,
+          }}
+        >
+          <strong style={{ fontSize: 13, color: 'var(--primary)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <BellRing size={15} /> Chọn gói đề xuất gia hạn để báo Học phí cho Phụ huynh
+          </strong>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 8 }}>
+            <div className="field" style={{ margin: 0 }}>
+              <label>Giáo trình dự kiến</label>
+              <select
+                className="select"
+                value={matchedNextCurr ? matchedNextCurr.name : '__custom__'}
+                onChange={(e) => {
+                  if (e.target.value !== '__custom__') {
+                    applyNextPackageVars(e.target.value, nextFormat, nextSessions);
+                  }
+                }}
+              >
+                {renderCurriculumOptions()}
+                <option value="__custom__">-- Giữ nguyên / Tự nhập --</option>
+              </select>
+            </div>
+            <div className="field" style={{ margin: 0 }}>
+              <label>Hình thức</label>
+              <select
+                className="select"
+                value={normalizeClassFormat(nextFormat, enrollment.level || '')}
+                onChange={(e) => applyNextPackageVars(nextCurriculum, e.target.value, nextSessions)}
+              >
+                {allowedNextFormats.map((f) => (
+                  <option key={f} value={f}>{getFormatLabel(f)}</option>
+                ))}
+              </select>
+            </div>
+            <div className="field" style={{ margin: 0 }}>
+              <label>Số buổi gói tiếp theo</label>
+              <select
+                className="select"
+                value={allowedNextSessions.includes(Number(nextSessions)) ? String(nextSessions) : String(allowedNextSessions[0])}
+                onChange={(e) => applyNextPackageVars(nextCurriculum, nextFormat, Number(e.target.value))}
+              >
+                {allowedNextSessions.map((s) => (
+                  <option key={s} value={s}>{s} buổi</option>
+                ))}
+              </select>
+            </div>
+            <div className="field" style={{ margin: 0 }}>
+              <label>Học phí dự kiến (đ)</label>
+              <input
+                className="input"
+                type="number"
+                step="10000"
+                value={nextFee}
+                onChange={(e) => {
+                  const f = Number(e.target.value) || 0;
+                  setNextFee(f);
+                  setCustomMsg(rebuildMessage({ nextFee: f }));
+                }}
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Message preview */}
+        <div className="field field-full">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+            <label style={{ margin: 0 }}>Nội dung thông báo gửi Phụ huynh (Zalo / SMS)</label>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={saving}
+              onClick={copyAndMarkNotified}
+            >
+              <Copy size={14} /> Copy tin nhắn &amp; Đánh dấu Đã báo PH
+            </button>
+          </div>
+          <textarea
+            className="textarea"
+            rows={9}
+            value={customMsg}
+            onChange={(e) => setCustomMsg(e.target.value)}
+            style={{ fontSize: 13, lineHeight: 1.55 }}
+          />
+        </div>
+
+        {/* Parent renewal confirmation tracking */}
+        <div className="field field-full" style={{ padding: 12, borderRadius: 10, background: 'var(--bg-subtle)', display: 'grid', gap: 10 }}>
+          <label style={{ margin: 0 }}>Trạng thái phản hồi gia hạn của Phụ huynh</label>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {[
+              ['notified', 'Đã báo gói đầu — Chờ PH'],
+              ['renewed', 'PH đồng ý gia hạn'],
+              ['declined', 'PH không gia hạn / Tạm ngưng'],
+              ['', 'Đặt lại: Chưa báo'],
+            ].map(([val, lbl]) => {
+              const active = renewalStatus === val;
+              return (
+                <button
+                  key={val || 'none'}
+                  type="button"
+                  className={`btn btn-sm ${active ? (val === 'renewed' ? 'btn-success' : val === 'declined' ? 'btn-danger' : 'btn-primary') : ''}`}
+                  onClick={() => setRenewalStatus(val)}
+                >
+                  {active && <CheckCircle2 size={13} />} {lbl}
+                </button>
+              );
+            })}
+          </div>
+          <div className="field" style={{ margin: 0 }}>
+            <label>Ghi chú phản hồi của Phụ huynh</label>
+            <input
+              className="input"
+              value={renewalNote}
+              onChange={(e) => setRenewalNote(e.target.value)}
+              placeholder="VD: Phụ huynh đồng ý đóng tiếp gói 24 buổi, chuyển khoản vào thứ 6..."
+            />
+          </div>
+        </div>
+
+        <div className="modal-footer field-full" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+          <div>
+            {onOpenRenew && (
+              <button
+                type="button"
+                className="btn btn-success"
+                onClick={() => {
+                  onClose();
+                  onOpenRenew(enrollment);
+                }}
+              >
+                <RefreshCw size={14} /> Tạo khóa gia hạn ngay
+              </button>
+            )}
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button type="button" className="btn" onClick={onClose}>Đóng</button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={saving}
+              onClick={() => saveStatus(renewalStatus, renewalNote)}
+            >
+              {saving ? 'Đang lưu...' : 'Lưu trạng thái'}
+            </button>
+          </div>
+        </div>
+      </div>
     </ModalDialog>
   );
 }

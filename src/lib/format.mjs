@@ -52,3 +52,58 @@ export function buildFeeNoticeMessage({
     .filter(Boolean)
     .join('\n');
 }
+
+export function buildFirstPackageRenewalMessage({
+  studentName,
+  parentName,
+  courseName,
+  packageNo = 1,
+  usedSessions = 0,
+  totalSessions = 0,
+  remainingSessions = 0,
+  startDate = '',
+  expectedEndDate = '',
+  joinedExistingGroup = false,
+  groupRefStartDate = '',
+  currentBalance = 0,
+  nextCourseName = '',
+  nextSessions = 0,
+  nextFee = 0,
+  portalUrl = '',
+}) {
+  const pkgLabel = Number(packageNo || 1) === 1 ? 'Khóa học Gói đầu' : `Khóa học Gói ${packageNo}`;
+  const lines = [
+    `[HAPPY DAYS — THÔNG BÁO ${pkgLabel.toUpperCase()} & GIA HẠN]`,
+    `Kính gửi ${parentName || 'Quý phụ huynh'},`,
+    `Trung tâm Âm nhạc Happy Days xin thông báo tiến độ ${pkgLabel} của bé ${studentName}:`,
+    `- Khóa hiện tại: ${courseName}`,
+    joinedExistingGroup && startDate
+      ? `- Lưu ý ghép nhóm: Bé vào học từ ngày ${formatDateVN(startDate)}${groupRefStartDate && groupRefStartDate < startDate ? ` (ghép vào nhóm mở ngày ${formatDateVN(groupRefStartDate)})` : ''} và được tính đủ trọn gói ${totalSessions} buổi riêng của bé.`
+      : startDate
+      ? `- Ngày bắt đầu: ${formatDateVN(startDate)}`
+      : '',
+    `- Tiến độ gói hiện tại: Đã học ${usedSessions}/${totalSessions} buổi • Còn lại ${remainingSessions} buổi`,
+    expectedEndDate ? `- Dự kiến kết thúc ${pkgLabel.toLowerCase()}: ${formatDateVN(expectedEndDate)}` : '',
+    Number(currentBalance) > 0 ? `- Học phí còn lại của gói hiện tại: ${formatMoney(currentBalance)}` : '',
+  ];
+
+  if (nextCourseName || Number(nextFee) > 0) {
+    lines.push('');
+    lines.push('📌 Thông tin Học phí nếu đăng ký gia hạn tiếp:');
+    if (nextCourseName) {
+      lines.push(`- Gói đề xuất tiếp theo: ${nextCourseName}${nextSessions ? ` (${nextSessions} buổi)` : ''}`);
+    }
+    if (Number(nextFee) > 0) {
+      lines.push(`- Học phí dự kiến: ${formatMoney(nextFee)}`);
+    }
+  }
+
+  lines.push('');
+  lines.push('Quý phụ huynh vui lòng phản hồi giúp trung tâm xem gia đình có dự định đăng ký gia hạn thêm gói tiếp theo cho bé hay không để trung tâm sắp xếp lịch học & giữ chỗ cho bé ạ.');
+  if (portalUrl) {
+    lines.push(`👉 Xem chi tiết buổi học & bấm xác nhận gia hạn trực tiếp tại Cổng Phụ huynh: ${portalUrl}`);
+  }
+  lines.push('Trân trọng cảm ơn Quý phụ huynh!');
+
+  return lines.filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== '')).join('\n');
+}

@@ -3,10 +3,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { ArrowLeft, Award, BookOpen, CalendarClock, Edit3, History, Link2, Plus, RefreshCw, Save, Sparkles, Trash2 } from 'lucide-react';
+import { ArrowLeft, Award, BellRing, BookOpen, CalendarClock, Edit3, History, Link2, Plus, RefreshCw, Save, Sparkles, Trash2 } from 'lucide-react';
 import { AppShell, apiJson, useApp } from '../../../components/AppShell';
 import { AttendanceBadge, DeptBadge, InvoiceBadge, ModalDialog } from '../../../components/UiPrimitives';
-import { EditEnrollmentModal, EnrollmentModal, ReceiptModal, copyToClipboard, getFormatLabel, renderCurriculumOptions } from '../../../components/CenterModals';
+import { EditEnrollmentModal, EnrollmentModal, FirstPackageRenewalModal, ReceiptModal, copyToClipboard, getFormatLabel, renderCurriculumOptions } from '../../../components/CenterModals';
+import { getRenewalStatusMeta } from '../../../../lib/group-classes.mjs';
 import {
   CLASS_FORMATS,
   findCurriculumInfo,
@@ -27,6 +28,7 @@ function StudentDetailContent() {
   const [data, setData] = useState(null);
   const [enrollOpen, setEnrollOpen] = useState(false);
   const [renewPreset, setRenewPreset] = useState(null);
+  const [renewalModalEnr, setRenewalModalEnr] = useState(null);
   const [editEnr, setEditEnr] = useState(null);
   const [currModal, setCurrModal] = useState(null);
   const [noteModal, setNoteModal] = useState(null);
@@ -259,7 +261,20 @@ function StudentDetailContent() {
                 <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                   <DeptBadge department={e.department} />
                   <strong>{e.course_name}</strong>
+                  <span className="badge badge-primary">
+                    {Number(e.package_no || 1) === 1 ? 'Gói đầu' : `Gói ${e.package_no}`}
+                  </span>
                   <span className="badge badge-neutral">{e.class_format} • {e.level || 'Cơ bản'}</span>
+                  {Boolean(e.joined_existing_group) && (
+                    <span className="badge badge-music">
+                      Vào ghép nhóm sau{e.group_ref_start_date ? ` (nhóm mở ${formatDateVN(e.group_ref_start_date)})` : ''}
+                    </span>
+                  )}
+                  {!isTeacher && e.renewal_status && (
+                    <span className={`badge ${getRenewalStatusMeta(e.renewal_status).badgeClass}`}>
+                      {getRenewalStatusMeta(e.renewal_status).shortLabel}
+                    </span>
+                  )}
                 </div>
                 <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginTop: 4 }}>
                   GV: <strong>{e.teacher_name || 'Chưa phân'}</strong> • Lịch: {formatStudyDays(e.study_days)} ({e.study_time}) {e.room ? `• ${e.room}` : ''} {!isTeacher && <>• Giáo trình: <strong>{e.curriculum_name || '—'}</strong></>}
@@ -267,9 +282,19 @@ function StudentDetailContent() {
                 <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
                   Bắt đầu: {formatDateVN(e.start_date)} → Dự kiến kết thúc: <strong>{formatDateVN(e.expected_end_date)}</strong> • Còn <strong>{e.remaining_sessions}/{e.total_sessions}</strong> buổi (Nghỉ phép: {e.excused_sessions})
                 </div>
+                {!isTeacher && e.renewal_note && (
+                  <div style={{ fontSize: 12, color: 'var(--primary)', marginTop: 2 }}>
+                    📝 Phản hồi gia hạn: {e.renewal_note}
+                  </div>
+                )}
               </div>
               <div className="row-actions">
                 {!isTeacher && <button type="button" className="btn btn-sm" onClick={() => setCurrModal(e)}>Đổi giáo trình</button>}
+                {!isTeacher && e.status === 'Đang học' && (
+                  <button type="button" className="btn btn-sm" onClick={() => setRenewalModalEnr(e)}>
+                    <BellRing size={13} /> {Number(e.package_no || 1) === 1 ? 'Báo gói đầu' : 'Báo gia hạn'}
+                  </button>
+                )}
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => setNoteModal(e)}>Nhận xét</button>
                 {perms.canManageStudents && (
                   <>
@@ -460,6 +485,17 @@ function StudentDetailContent() {
       )}
 
       <EnrollmentModal open={enrollOpen} studentId={student.id} studentName={student.full_name} presetEnrollment={renewPreset} onClose={() => { setEnrollOpen(false); setRenewPreset(null); }} onSaved={load} />
+      <FirstPackageRenewalModal
+        open={Boolean(renewalModalEnr)}
+        enrollment={renewalModalEnr}
+        student={student}
+        onClose={() => setRenewalModalEnr(null)}
+        onSaved={load}
+        onOpenRenew={(enr) => {
+          setRenewPreset(enr);
+          setEnrollOpen(true);
+        }}
+      />
       <EditEnrollmentModal enrollment={editEnr} onClose={() => setEditEnr(null)} onSaved={load} />
       <CurriculumChangeModal enrollment={currModal} studentId={student.id} onClose={() => setCurrModal(null)} onSaved={load} />
       <ProgressNoteModal enrollment={noteModal} student={student} onClose={() => setNoteModal(null)} onSaved={load} />

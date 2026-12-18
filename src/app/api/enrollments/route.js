@@ -1,4 +1,4 @@
-import { calculateCourseSchedule, checkCandidateConflicts, currentYear, ensureResolvedPianoCourse, getDb, getEffectiveDept, getTeacherScopeId, isIndividualClassFormat, logStudentHistory, nextCode, requireApiUser, todayISO } from '../../../lib/center-service.mjs';
+import { calculateCourseSchedule, checkCandidateConflicts, currentYear, ensureResolvedPianoCourse, getDb, getEffectiveDept, getTeacherScopeId, isIndividualClassFormat, logStudentHistory, nextCode, nextStudentPackageNo, requireApiUser, todayISO } from '../../../lib/center-service.mjs';
 
 export async function GET(req) {
   const auth = await requireApiUser(req);
@@ -161,14 +161,19 @@ export async function POST(req) {
     (course ? course.name : `${resolvedSubject} (${totalSessions} buổi)`);
   const curriculumName = resolvedPiano?.curriculumName || rawCurriculum;
 
-  const enrollmentId = await db.transaction(async (tx) => {
+  const joinedExistingGroup = body.joined_existing_group ? 1 : 0;
+  const groupRefStartDate = joinedExistingGroup ? String(body.group_ref_start_date || '').slice(0, 10) : '';
+  const renewFromEnrollmentId = body.renew_from_enrollment_id ? Number(body.renew_from_enrollment_id) : null;
+
+  const { enrollmentId, packageNo } = await db.transaction(async (tx) => {
+    const pkgNo = await nextStudentPackageNo(tx, studentId);
     const info = await tx.run(
       `INSERT INTO enrollments (
         student_id, course_id, teacher_id, branch_id, department, subject, class_format, level,
         curriculum_name, course_name, is_custom_sessions, total_sessions, remaining_sessions,
         fee_per_session, tuition_fee, discount_amount, final_fee, study_days, study_time, room,
-        start_date, expected_end_date
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        start_date, expected_end_date, package_no, joined_existing_group, group_ref_start_date
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       studentId,
       course ? course.id : null,
       teacherId,
@@ -190,16 +195,35 @@ export async function POST(req) {
       studyTime,
       room,
       startDate,
-      expectedEndDate
+      expectedEndDate,
+      pkgNo,
+      joinedExistingGroup,
+      groupRefStartDate
     );
 
     const newEnrId = Number(info.lastInsertRowid);
+    if (renewFromEnrollmentId) {
+      await tx.run(
+        `UPDATE enrollments
+         SET renewal_status = 'renewed',
+             renewal_note = CASE WHEN renewal_note = '' THEN ? ELSE renewal_note END
+         WHERE id = ? AND student_id = ?`,
+        `Đã tạo gói gia hạn mới: ${courseName} (${totalSessions} buổi)`,
+        renewFromEnrollmentId,
+        studentId
+      );
+    }
+
+    const pkgTag = pkgNo === 1 ? 'Gói đầu' : `Gói ${pkgNo}`;
+    const groupNote = joinedExistingGroup
+      ? ` • Ghép xen nhóm đang học${groupRefStartDate ? ` (nhóm mở ${groupRefStartDate})` : ''} — tính đủ ${totalSessions} buổi riêng từ ngày vào`
+      : '';
     await logStudentHistory(tx, {
       studentId,
       enrollmentId: newEnrId,
       changeType: 'Đăng ký khóa',
-      title: `Đăng ký khóa ${courseName}`,
-      detail: `Từ ${startDate} đến ${expectedEndDate} • Lịch ${studyDays} (${body.study_time || '17:00-18:00'}) • ${totalSessions} buổi`,
+      title: `Đăng ký ${pkgTag}: ${courseName}`,
+      detail: `Từ ${startDate} đến ${expectedEndDate} • Lịch ${studyDays} (${body.study_time || '17:00-18:00'}) • ${totalSessions} buổi${groupNote}`,
       changedBy: auth.user.full_name,
     });
     if (curriculumName) {
@@ -231,8 +255,18 @@ export async function POST(req) {
         discount > 0 ? `Đã giảm học phí ${discount.toLocaleString('vi-VN')}đ` : ''
       );
     }
-    return newEnrId;
+    return { enrollmentId: newEnrId, packageNo: pkgNo };
   });
 
-  return Response.json({ id: enrollmentId, expected_end_date: expectedEndDate, final_fee: finalFee }, { status: 201 });
+  return Response.json(
+    {
+      id: enrollmentId,
+      package_no: packageNo,
+      joined_existing_group: Boolean(joinedExistingGroup),
+      group_ref_start_date: groupRefStartDate,
+      expected_end_date: expectedEndDate,
+      final_fee: finalFee,
+    },
+    { status: 201 }
+  );
 }

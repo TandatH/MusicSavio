@@ -32,6 +32,8 @@ import {
   teacherTeachesStudent,
 } from '../src/lib/center-service.mjs';
 import { OFFICIAL_PIANO_COURSES, resolvePianoCourse } from '../lib/piano-curriculum.mjs';
+import { buildActiveGroupClasses, previewMidGroupJoinPlan } from '../lib/group-classes.mjs';
+import { buildFirstPackageRenewalMessage } from '../src/lib/format.mjs';
 import { applyStudentFiltersAndSort, extractStudentFilterOptions } from '../src/lib/student-view.mjs';
 import {
   filterActiveIntakes,
@@ -1010,6 +1012,363 @@ print(json.dumps({
     assert.equal(enr.class_format, '2HV');
     assert.equal(enr.course_name, 'SC3 & CB1_2HV_12b');
     assert.equal(enr.final_fee, 3240000);
+  } finally {
+    closeDb();
+    db.close();
+    if (prevEnv === undefined) delete process.env.CENTER_DB_PATH;
+    else process.env.CENTER_DB_PATH = prevEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Per-module separated Excel templates have 1 visible sheet, hidden lookup, date pickers, time dropdowns, and isolated round-trip imports', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-mod-xlsx-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const prevEnv = process.env.CENTER_DB_PATH;
+  process.env.CENTER_DB_PATH = dbPath;
+  closeDb();
+  const db = initDatabase(dbPath);
+  try {
+    const moduleSpecs = [
+      { key: 'students', visibleSheet: 'DS HỌC VIÊN', dateSqrefs: ['D5:D200', 'L5:L200', 'V5:V200', 'W5:W200'], timeSqref: 'Q5:Q200' },
+      { key: 'courses', visibleSheet: 'KHÓA HỌC', dateSqrefs: [], timeSqref: null },
+      { key: 'teachers', visibleSheet: 'GIÁO VIÊN', dateSqrefs: [], timeSqref: null },
+      { key: 'curriculums', visibleSheet: 'GIÁO TRÌNH', dateSqrefs: ['D5:D150'], timeSqref: null },
+      { key: 'holidays', visibleSheet: 'NGÀY LỄ NGHỈ', dateSqrefs: ['B5:B100'], timeSqref: null },
+      { key: 'leads', visibleSheet: 'KHÁCH HỌC THỬ', dateSqrefs: ['G5:G150'], timeSqref: 'H5:H150' },
+    ];
+
+    const buffers = {};
+    for (const spec of moduleSpecs) {
+      const buf = await buildTemplateWorkbookBuffer(spec.key);
+      buffers[spec.key] = buf;
+      const outPath = path.join(tmpDir, `tpl-${spec.key}.xlsx`);
+      fs.writeFileSync(outPath, buf);
+
+      const pyOut = execFileSync(
+        'python',
+        [
+          '-c',
+          `import json, openpyxl, sys, zipfile, xml.etree.ElementTree as ET
+ECMA_ORDER = [
+  'sheetPr','dimension','sheetViews','sheetFormatPr','cols','sheetData','sheetCalcPr',
+  'sheetProtection','protectedRanges','scenarios','autoFilter','sortState','dataConsolidate',
+  'customSheetViews','mergeCells','phoneticPr','conditionalFormatting','dataValidations',
+  'hyperlinks','printOptions','pageMargins','pageSetup','headerFooter','rowBreaks','colBreaks',
+  'customProperties','cellWatches','ignoredErrors','smartTags','drawing','legacyDrawing','extLst'
+]
+with zipfile.ZipFile(sys.argv[1]) as zf:
+  for nm in sorted(zf.namelist()):
+    if nm.startswith('xl/worksheets/') and nm.endswith('.xml'):
+      root = ET.fromstring(zf.read(nm))
+      tags = [c.tag.split('}')[-1] for c in root]
+      idxs = [ECMA_ORDER.index(t) for t in tags]
+      assert idxs == sorted(idxs), f'Invalid ECMA-376 order in {nm}: {tags}'
+wb = openpyxl.load_workbook(sys.argv[1], data_only=False)
+visible = [ws.title for ws in wb.worksheets if ws.sheet_state == 'visible']
+hidden = [ws.title for ws in wb.worksheets if ws.sheet_state == 'hidden']
+ws = wb[visible[0]]
+dvs = {str(dv.sqref): {'type': dv.type, 'operator': dv.operator, 'formula1': dv.formula1, 'formula2': dv.formula2} for dv in ws.data_validations.dataValidation}
+sample_date_cells = {}
+for coord in ['D5', 'L5', 'V5', 'B5', 'G5']:
+  c = ws[coord]
+  sample_date_cells[coord] = {'num_fmt': c.number_format, 'val_type': type(c.value).__name__}
+print(json.dumps({'visible': visible, 'hidden': hidden, 'dvs': dvs, 'sample_date_cells': sample_date_cells}, ensure_ascii=False))`,
+          outPath,
+        ],
+        { encoding: 'utf8' }
+      );
+      const parsed = JSON.parse(pyOut);
+      assert.deepEqual(parsed.visible, [spec.visibleSheet], `Module ${spec.key} should show only 1 visible sheet`);
+      assert.deepEqual(parsed.hidden, ['TRA CỨU'], `Module ${spec.key} should hide TRA CỨU lookup sheet`);
+      for (const dRef of spec.dateSqrefs) {
+        assert.ok(parsed.dvs[dRef], `Module ${spec.key} missing date validation on ${dRef}`);
+        assert.equal(parsed.dvs[dRef].type, 'date');
+        assert.equal(parsed.dvs[dRef].operator, 'between');
+      }
+      if (spec.timeSqref) {
+        assert.ok(parsed.dvs[spec.timeSqref], `Module ${spec.key} missing time dropdown on ${spec.timeSqref}`);
+        assert.equal(parsed.dvs[spec.timeSqref].type, 'list');
+      }
+      if (spec.key === 'students') {
+        assert.equal(parsed.sample_date_cells.D5.num_fmt, 'dd/mm/yyyy');
+        assert.equal(parsed.sample_date_cells.V5.num_fmt, 'dd/mm/yyyy');
+      }
+      if (spec.key === 'curriculums') {
+        assert.equal(parsed.sample_date_cells.D5.num_fmt, 'dd/mm/yyyy');
+      }
+      if (spec.key === 'holidays') {
+        assert.equal(parsed.sample_date_cells.B5.num_fmt, 'dd/mm/yyyy');
+      }
+      if (spec.key === 'leads') {
+        assert.equal(parsed.sample_date_cells.G5.num_fmt, 'dd/mm/yyyy');
+      }
+    }
+
+    // Wrong-module protection: uploading teachers file into students module must throw clear error
+    await assert.rejects(
+      () => importStudentsFromExcelBuffer(buffers.teachers, { module: 'students' }),
+      /không đúng mẫu Học viên/i
+    );
+    await assert.rejects(
+      () => importStudentsFromExcelBuffer(buffers.students, { module: 'holidays' }),
+      /không đúng mẫu Ngày lễ nghỉ/i
+    );
+
+    // 1. Round-trip import: Students (with Excel serial date & numeric time fraction)
+    {
+      const wb = XLSX.read(buffers.students, { type: 'buffer' });
+      const ws = wb.Sheets['DS HỌC VIÊN'];
+      ws['B6'] = { t: 's', v: 'Chi' };
+      ws['C6'] = { t: 's', v: 'Phạm Lan Chi' };
+      ws['D6'] = { t: 'n', v: 43101 }; // 2018-01-01 Excel serial
+      ws['I6'] = { t: 's', v: 'HP 1A' };
+      ws['K6'] = { t: 's', v: 'Nhóm' };
+      ws['P6'] = { t: 's', v: '2,4' };
+      ws['Q6'] = { t: 'n', v: 18 / 24 }; // 18:00 numeric Excel time -> 18:00-19:00
+      ws['T6'] = { t: 'n', v: 24 };
+      ws['V6'] = { t: 'n', v: 46374 }; // 2026-12-18 Excel serial
+      const res = await importStudentsFromExcelBuffer(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }), { module: 'students' });
+      assert.equal(res.importedStudents, 1);
+      const st = db.prepare("SELECT * FROM students WHERE full_name = 'Phạm Lan Chi'").get();
+      assert.equal(st.dob, '2018-01-01');
+      assert.equal(st.birth_year, 2018);
+      const enr = db.prepare('SELECT * FROM enrollments WHERE student_id = ?').get(st.id);
+      assert.equal(enr.start_date, '2026-12-18');
+      assert.equal(enr.study_time, '18:00-19:00');
+    }
+
+    // 2. Round-trip import: Courses
+    {
+      const wb = XLSX.read(buffers.courses, { type: 'buffer' });
+      const ws = wb.Sheets['KHÓA HỌC'];
+      ws['B6'] = { t: 's', v: 'Âm nhạc' };
+      ws['C6'] = { t: 's', v: 'Guitar' };
+      ws['D6'] = { t: 's', v: "Cá nhân 30'" };
+      ws['E6'] = { t: 's', v: 'CB1' };
+      ws['F6'] = { t: 's', v: 'Guitar CB1_CN30_12b' };
+      ws['G6'] = { t: 'n', v: 12 };
+      ws['H6'] = { t: 'n', v: 2800000 };
+      ws['J6'] = { t: 'n', v: 30 };
+      const res = await importStudentsFromExcelBuffer(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }), { module: 'courses' });
+      assert.equal(res.importedCourses, 1);
+      const row = db.prepare("SELECT * FROM courses WHERE name = 'Guitar CB1_CN30_12b'").get();
+      assert.equal(row.price, 2800000);
+    }
+
+    // 3. Round-trip import: Teachers
+    {
+      const wb = XLSX.read(buffers.teachers, { type: 'buffer' });
+      const ws = wb.Sheets['GIÁO VIÊN'];
+      ws['B6'] = { t: 's', v: 'Thầy Nguyễn Hoàng Nam' };
+      ws['C6'] = { t: 's', v: 'Thầy Nam' };
+      ws['D6'] = { t: 's', v: 'Âm nhạc' };
+      ws['E6'] = { t: 's', v: 'Guitar' };
+      ws['F6'] = { t: 's', v: '0909888777' };
+      ws['H6'] = { t: 's', v: 'Thứ 3, 5, 7' };
+      ws['J6'] = { t: 's', v: 'Theo tiết' };
+      ws['K6'] = { t: 'n', v: 150000 };
+      const res = await importStudentsFromExcelBuffer(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }), { module: 'teachers' });
+      assert.equal(res.importedTeachers, 1);
+      const row = db.prepare("SELECT * FROM teachers WHERE short_name = 'Thầy Nam'").get();
+      assert.equal(row.rate_amount, 150000);
+    }
+
+    // 4. Round-trip import: Curriculums (with Excel serial date)
+    {
+      const wb = XLSX.read(buffers.curriculums, { type: 'buffer' });
+      const ws = wb.Sheets['GIÁO TRÌNH'];
+      ws['B6'] = { t: 's', v: 'Guitar Method Book 1' };
+      ws['C6'] = { t: 's', v: 'Âm nhạc' };
+      ws['D6'] = { t: 'n', v: 46374 }; // 2026-12-18
+      ws['E6'] = { t: 'n', v: 90000 };
+      ws['F6'] = { t: 'n', v: 140000 };
+      ws['G6'] = { t: 'n', v: 15 };
+      ws['H6'] = { t: 'n', v: 3 };
+      ws['I6'] = { t: 'n', v: 12 };
+      const res = await importStudentsFromExcelBuffer(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }), { module: 'curriculums' });
+      assert.equal(res.importedCurriculums, 1);
+      const row = db.prepare("SELECT * FROM curriculums WHERE name = 'Guitar Method Book 1'").get();
+      assert.equal(row.import_date, '2026-12-18');
+      assert.equal(row.stock, 12);
+    }
+
+    // 5. Round-trip import: Holidays (with Excel serial date)
+    {
+      const wb = XLSX.read(buffers.holidays, { type: 'buffer' });
+      const ws = wb.Sheets['NGÀY LỄ NGHỈ'];
+      ws['B6'] = { t: 'n', v: 46507 }; // 2027-04-30
+      ws['C6'] = { t: 's', v: 'Lễ Giải phóng 30/4' };
+      ws['D6'] = { t: 's', v: 'Tất cả' };
+      const res = await importStudentsFromExcelBuffer(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }), { module: 'holidays' });
+      assert.equal(res.importedHolidays, 1);
+      const row = db.prepare("SELECT * FROM holidays WHERE holiday_date = '2027-04-30'").get();
+      assert.equal(row.name, 'Lễ Giải phóng 30/4');
+    }
+
+    // 6. Round-trip import: Leads (with Excel serial date & time slot)
+    {
+      const wb = XLSX.read(buffers.leads, { type: 'buffer' });
+      const ws = wb.Sheets['KHÁCH HỌC THỬ'];
+      ws['B6'] = { t: 's', v: 'Anh Hoàng Tuấn' };
+      ws['C6'] = { t: 's', v: '0912345678' };
+      ws['E6'] = { t: 's', v: 'Piano' };
+      ws['G6'] = { t: 'n', v: 46380 }; // 2026-12-24
+      ws['H6'] = { t: 's', v: '18:00-19:00' };
+      ws['I6'] = { t: 's', v: 'Zalo' };
+      ws['J6'] = { t: 's', v: 'Đã hẹn học thử' };
+      const res = await importStudentsFromExcelBuffer(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }), { module: 'leads' });
+      assert.ok(res.importedLeads >= 1);
+      const row = db.prepare("SELECT * FROM leads WHERE phone = '0912345678'").get();
+      assert.equal(row.status, 'Đã hẹn học thử');
+      assert.match(row.note, /2026-12-24/);
+      assert.match(row.note, /18:00-19:00/);
+    }
+  } finally {
+    closeDb();
+    db.close();
+    if (prevEnv === undefined) delete process.env.CENTER_DB_PATH;
+    else process.env.CENTER_DB_PATH = prevEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Mid-course group join counts full student sessions forward from join date & first-package renewal tracking works end-to-end', async () => {
+  // 1. Pure group-class grouping & late-joiner schedule math
+  const running = buildActiveGroupClasses([
+    {
+      id: 101,
+      student_id: 1,
+      student_name: 'Tâm An',
+      status: 'Đang học',
+      branch_id: 1,
+      teacher_id: 2,
+      teacher_name: 'Sr Mỹ Anh',
+      department: 'Âm nhạc',
+      subject: 'Piano',
+      class_format: 'Nhóm',
+      study_days: '2,4',
+      study_time: '17:00-18:00',
+      room: 'Phòng Piano 1',
+      start_date: '2026-12-02',
+      expected_end_date: '2027-01-13',
+      used_sessions: 4,
+      total_sessions: 12,
+      remaining_sessions: 8,
+    },
+    {
+      id: 102,
+      student_id: 2,
+      student_name: 'Minh Khôi',
+      status: 'Đang học',
+      branch_id: 1,
+      teacher_id: 2,
+      teacher_name: 'Sr Mỹ Anh',
+      department: 'Âm nhạc',
+      subject: 'Piano',
+      class_format: 'Nhóm',
+      study_days: '2,4',
+      study_time: '17:00-18:00',
+      room: 'Phòng Piano 1',
+      start_date: '2026-12-07',
+      expected_end_date: '2027-01-18',
+      used_sessions: 3,
+      total_sessions: 12,
+      remaining_sessions: 9,
+    },
+    {
+      id: 103,
+      student_id: 3,
+      student_name: 'Gia Huy',
+      status: 'Đang học',
+      branch_id: 1,
+      teacher_id: 2,
+      teacher_name: 'Sr Mỹ Anh',
+      department: 'Âm nhạc',
+      subject: 'Piano',
+      class_format: "Cá nhân 30'", // Individual class must NOT appear as a joinable group
+      study_days: '3,5',
+      study_time: '18:00-18:30',
+      room: 'Phòng Piano 1',
+      start_date: '2026-12-01',
+      expected_end_date: '2027-01-12',
+      used_sessions: 2,
+      total_sessions: 12,
+      remaining_sessions: 10,
+    },
+  ]);
+
+  assert.equal(running.length, 1);
+  assert.equal(running[0].memberCount, 2);
+  assert.equal(running[0].groupStartDate, '2026-12-02');
+  assert.equal(running[0].groupSessionsElapsed, 4);
+
+  // Late joiner enters on 2026-12-16 with their OWN 12-session package (despite group already running 4 sessions)
+  const plan = previewMidGroupJoinPlan({
+    groupStartDate: running[0].groupStartDate,
+    groupSessionsElapsed: running[0].groupSessionsElapsed,
+    studyDays: running[0].study_days,
+    joinDate: '2026-12-16',
+    totalSessions: 12,
+    holidays: ['2026-12-25', '2027-01-01'],
+  });
+  assert.equal(plan.joinedAfterGroupStarted, true);
+  assert.equal(plan.totalSessions, 12);
+  assert.equal(plan.sessionCountPlanned, 12);
+  // 2026-12-16 (Wed) counting 12 Mon/Wed sessions forward lands on 2027-01-25 (later than original group's 2027-01-13!)
+  assert.equal(plan.expectedEndDate, '2027-01-25');
+  assert.ok(plan.expectedEndDate > running[0].groupLatestEndDate);
+
+  // 2. Database schema, package_no, mid-group join columns, renewal status & message builder
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-group-ren-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const prevEnv = process.env.CENTER_DB_PATH;
+  process.env.CENTER_DB_PATH = dbPath;
+  closeDb();
+  const db = initDatabase(dbPath);
+  try {
+    const st = db.prepare("SELECT id, full_name, parent_name, portal_token FROM students WHERE code = 'HV001'").get();
+    const firstEnr = db.prepare('SELECT * FROM enrollments WHERE student_id = ? ORDER BY id ASC LIMIT 1').get(st.id);
+    assert.equal(Number(firstEnr.package_no), 1);
+
+    // Mark joined_existing_group + renewal notified -> renewed and check Parent Portal reflects it
+    db.prepare(
+      `UPDATE enrollments
+       SET joined_existing_group = 1, group_ref_start_date = '2026-11-15',
+           renewal_status = 'notified', renewal_notified_at = '2026-12-18',
+           renewal_note = 'Đã báo gói đầu 24b'
+       WHERE id = ?`
+    ).run(firstEnr.id);
+
+    const portal = await getParentPortalData(st.portal_token);
+    const pEnr = portal.enrollments.find((e) => e.id === firstEnr.id);
+    assert.equal(Number(pEnr.package_no), 1);
+    assert.equal(Number(pEnr.joined_existing_group), 1);
+    assert.equal(pEnr.group_ref_start_date, '2026-11-15');
+    assert.equal(pEnr.renewal_status, 'notified');
+
+    const msg = buildFirstPackageRenewalMessage({
+      studentName: st.full_name,
+      parentName: st.parent_name,
+      courseName: pEnr.course_name,
+      packageNo: 1,
+      usedSessions: 9,
+      totalSessions: 12,
+      remainingSessions: 3,
+      startDate: '2026-12-16',
+      expectedEndDate: '2027-01-25',
+      joinedExistingGroup: true,
+      groupRefStartDate: '2026-12-02',
+      nextCourseName: 'SC1 & SC2_N_24b',
+      nextSessions: 24,
+      nextFee: 3500000,
+      portalUrl: `https://happydays.vn/parent/${st.portal_token}`,
+    });
+    assert.match(msg, /GÓI ĐẦU/i);
+    assert.match(msg, /tính đủ trọn gói 12 buổi riêng/i);
+    assert.match(msg, /SC1 & SC2_N_24b/);
+    assert.match(msg, /3\.500\.000 đ/);
+    assert.match(msg, /gia hạn/i);
   } finally {
     closeDb();
     db.close();

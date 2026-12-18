@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Plus, Trash2, UserPlus } from 'lucide-react';
 import { AppShell, apiJson, useApp } from '../../components/AppShell';
+import { ExcelModuleActions } from '../../components/ExcelModuleActions';
 import { DeptBadge, ModalDialog } from '../../components/UiPrimitives';
 import { formatDateVN, formatMoney, todayISO } from '../../lib/format.mjs';
 
@@ -177,9 +178,12 @@ function LeadsAndCmsContent() {
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
               <h2 className="card-title">Danh sách Khách đăng ký học thử từ Website</h2>
             </div>
-            <span className="badge badge-primary">
-              {isScoped ? `Phân hệ ${user.department_scope}` : 'Admin xem toàn bộ'}
-            </span>
+            <div className="row-actions" style={{ alignItems: 'center' }}>
+              <ExcelModuleActions moduleKey="leads" onImported={load} />
+              <span className="badge badge-primary">
+                {isScoped ? `Phân hệ ${user.department_scope}` : 'Admin xem toàn bộ'}
+              </span>
+            </div>
           </div>
 
           <div className="table-wrap">

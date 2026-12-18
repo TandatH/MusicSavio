@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { Camera, Download, Link2, MapPin, Plus, Printer, Trash2, Users, Wallet } from 'lucide-react';
 import { AppShell, apiJson, useApp } from '../../components/AppShell';
+import { ExcelModuleActions } from '../../components/ExcelModuleActions';
 import { DeptBadge, ModalDialog } from '../../components/UiPrimitives';
 import { copyToClipboard } from '../../components/CenterModals';
 import { formatDateVN, formatMoney, formatStudyDays, todayISO } from '../../lib/format';
@@ -107,9 +108,18 @@ function TeachersContent() {
                 </a>
               )}
               {perms.canManageTeachers && (
-                <button type="button" className="btn btn-sm btn-primary" onClick={() => setTeacherModal(null)}>
-                  <Plus size={15} /> Thêm GV
-                </button>
+                <>
+                  <ExcelModuleActions
+                    moduleKey="teachers"
+                    onImported={async () => {
+                      await refreshMeta();
+                      await load();
+                    }}
+                  />
+                  <button type="button" className="btn btn-sm btn-primary" onClick={() => setTeacherModal(null)}>
+                    <Plus size={15} /> Thêm GV
+                  </button>
+                </>
               )}
             </div>
           </div>

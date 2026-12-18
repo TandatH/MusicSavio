@@ -4,6 +4,7 @@ import { Suspense, useCallback, useEffect, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { Download, Plus } from 'lucide-react';
 import { AppShell, apiJson, useApp } from '../../components/AppShell';
+import { ExcelModuleActions } from '../../components/ExcelModuleActions';
 import { AttendanceBadge, DeptBadge, InvoiceBadge, ModalDialog } from '../../components/UiPrimitives';
 import { ReceiptModal, copyToClipboard } from '../../components/CenterModals';
 import { PrintPageButton } from '../../components/PrintButton';
@@ -229,7 +230,10 @@ function FinanceContent() {
         <>
           <div className="toolbar" style={{ justifyContent: 'space-between' }}>
             <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>Cảnh báo sắp hết kho khi tồn ≤ 5 cuốn</span>
-            <button type="button" className="btn btn-sm btn-primary" onClick={() => setCurrModal(null)}><Plus size={15} /> Nhập sách mới</button>
+            <div className="row-actions">
+              <ExcelModuleActions moduleKey="curriculums" onImported={load} />
+              <button type="button" className="btn btn-sm btn-primary" onClick={() => setCurrModal(null)}><Plus size={15} /> Nhập sách mới</button>
+            </div>
           </div>
           <div className="table-wrap">
             <table className="data-table responsive-table">

@@ -1,6 +1,7 @@
 import Link from 'next/link';
 import { getParentPortalData } from '../../../lib/center-service.mjs';
 import { AttendanceBadge, DeptBadge, InvoiceBadge } from '../../../components/UiPrimitives';
+import { ParentRenewalCard } from '../../../components/ParentRenewalCard';
 import { PrintPageButton } from '../../../components/PrintButton';
 import { formatDateVN, formatMoney, formatStudyDays } from '../../../lib/format';
 
@@ -24,6 +25,11 @@ export default async function ParentPortalPage({ params }) {
 
   const { student, enrollments, curriculumHistory = [], attendance, notes, homework, invoices, payments, holidays, settings } = data;
   const activeEnr = enrollments.filter((e) => e.status === 'Đang học');
+  const renewalAlertEnrs = activeEnr.filter(
+    (e) =>
+      (Number(e.package_no || 1) === 1 && (Boolean(e.renewal_status) || Number(e.remaining_sessions) <= 5)) ||
+      e.renewal_status === 'notified'
+  );
 
   return (
     <main className="portal-shell">
@@ -65,6 +71,10 @@ export default async function ParentPortalPage({ params }) {
         )}
       </section>
 
+      {renewalAlertEnrs.map((e) => (
+        <ParentRenewalCard key={`ren-${e.id}`} token={decodeURIComponent(token)} enrollment={e} />
+      ))}
+
       <section className="card" style={{ marginBottom: 14 }}>
         <h2 className="card-title" style={{ marginBottom: 12 }}>Khóa học đang theo &amp; Lịch học</h2>
         <div className="list-stack">
@@ -74,9 +84,15 @@ export default async function ParentPortalPage({ params }) {
                 <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                   <DeptBadge department={e.department} />
                   <strong>{e.course_name}</strong>
+                  <span className="badge badge-primary">
+                    {Number(e.package_no || 1) === 1 ? 'Gói đầu' : `Gói ${e.package_no}`}
+                  </span>
                   <span className="badge badge-neutral">
                     {e.class_format}{e.level ? ` • ${e.level}` : ''}
                   </span>
+                  {Boolean(e.joined_existing_group) && (
+                    <span className="badge badge-music">Vào ghép nhóm sau</span>
+                  )}
                   <span className={`badge ${e.status === 'Đang học' ? 'badge-success' : 'badge-neutral'}`}>{e.status}</span>
                 </div>
                 <div style={{ fontSize: 13, color: 'var(--text-secondary)', marginTop: 4 }}>
@@ -84,7 +100,7 @@ export default async function ParentPortalPage({ params }) {
                   {Number(e.final_fee) > 0 && <> • Học phí khóa: <strong>{formatMoney(e.final_fee)}</strong></>}
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
-                  Giáo trình: <strong>{e.curriculum_name || '—'}</strong> • Tổng: {e.total_sessions}b (Đã học: {e.used_sessions}b • Còn: {e.remaining_sessions}b • Nghỉ phép: {e.excused_sessions}b) • Dự kiến kết thúc: <strong>{formatDateVN(e.expected_end_date)}</strong>
+                  Giáo trình: <strong>{e.curriculum_name || '—'}</strong> • Bắt đầu: {formatDateVN(e.start_date)} • Tổng: {e.total_sessions}b (Đã học: {e.used_sessions}b • Còn: {e.remaining_sessions}b • Nghỉ phép: {e.excused_sessions}b) • Dự kiến kết thúc: <strong>{formatDateVN(e.expected_end_date)}</strong>
                 </div>
               </div>
             </div>
@@ -187,6 +203,10 @@ export default async function ParentPortalPage({ params }) {
           )}
         </div>
       </section>
+
+      {renewalAlertEnrs.map((e) => (
+        <ParentRenewalCard key={`ren-${e.id}`} token={decodeURIComponent(token)} enrollment={e} />
+      ))}
 
       <section className="card" style={{ marginBottom: 14 }}>
         <h2 className="card-title" style={{ marginBottom: 12 }}>Lịch sử các buổi đã học ({attendance.length} buổi)</h2>

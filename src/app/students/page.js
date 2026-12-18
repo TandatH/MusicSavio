@@ -1,11 +1,13 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { ArrowDown, ArrowUp, ArrowUpDown, Download, ExternalLink, Filter, Link2, Plus, RotateCcw, Upload } from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowUpDown, BellRing, Download, ExternalLink, Filter, Link2, Plus, RotateCcw } from 'lucide-react';
 import { AppShell, apiJson, useApp } from '../../components/AppShell';
 import { DeptBadge } from '../../components/UiPrimitives';
-import { EnrollmentModal, StudentFormModal, copyToClipboard } from '../../components/CenterModals';
+import { EnrollmentModal, FirstPackageRenewalModal, StudentFormModal, copyToClipboard } from '../../components/CenterModals';
+import { getRenewalStatusMeta } from '../../../lib/group-classes.mjs';
+import { ExcelModuleActions } from '../../components/ExcelModuleActions';
 import { PrintPageButton } from '../../components/PrintButton';
 import { formatDateVN, formatMoney, formatStudyDays } from '../../lib/format';
 import { applyStudentFiltersAndSort, extractStudentFilterOptions, getPrimaryEnrollment } from '../../lib/student-view.mjs';
@@ -37,8 +39,9 @@ function StudentsContent() {
   const [formOpen, setFormOpen] = useState(false);
   const [editStudent, setEditStudent] = useState(null);
   const [enrollTarget, setEnrollTarget] = useState(null);
+  const [renewPreset, setRenewPreset] = useState(null);
+  const [renewalModalTarget, setRenewalModalTarget] = useState(null);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
-  const fileRef = useRef(null);
 
   const load = useCallback(async () => {
     try {
@@ -127,30 +130,6 @@ function StudentsContent() {
     return { total, studying, pausedOrStopped, musicCourses, expiringSoon, totalRemaining, totalDebt };
   }, [filteredAndSorted]);
 
-  const handleImportXlsx = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const fd = new FormData();
-    fd.append('file', file);
-    try {
-      const res = await apiJson('/api/import/xlsx', { method: 'POST', body: fd });
-      const parts = [
-        res.importedStudents ? `${res.importedStudents} HV` : '',
-        res.importedEnrollments ? `${res.importedEnrollments} khóa đăng ký` : '',
-        res.importedCourses ? `${res.importedCourses} khóa học` : '',
-        res.importedTeachers ? `${res.importedTeachers} giáo viên` : '',
-        res.importedCurriculums ? `${res.importedCurriculums} giáo trình` : '',
-        res.importedHolidays ? `${res.importedHolidays} ngày lễ` : '',
-      ].filter(Boolean);
-      toast(`Import thành công: ${parts.join(', ') || 'không có dữ liệu mới'} (bỏ qua ${res.skipped} dòng trùng)`, 'success');
-      load();
-    } catch (err) {
-      toast(err.message, 'error');
-    } finally {
-      e.target.value = '';
-    }
-  };
-
   const renderSortBtn = (field, label) => {
     const isActive = sortBy === field;
     return (
@@ -223,9 +202,12 @@ function StudentsContent() {
           <div className="row-actions">
             {!isTeacher && <PrintPageButton label="In danh sách" docTitle="Danh-sach-Hoc-vien-Happy-Days" />}
             {!isTeacher && (
-              <a className="btn btn-sm" href="/api/export/template">
-                <Download size={15} /> File mẫu Import
-              </a>
+              <ExcelModuleActions
+                moduleKey="students"
+                showTemplate={true}
+                showImport={Boolean(perms.canManageStudents)}
+                onImported={load}
+              />
             )}
             {perms.canExport && (
               <>
@@ -238,22 +220,16 @@ function StudentsContent() {
               </>
             )}
             {perms.canManageStudents && (
-              <>
-                <input ref={fileRef} type="file" accept=".xlsx,.xls" hidden onChange={handleImportXlsx} />
-                <button type="button" className="btn btn-sm" onClick={() => fileRef.current?.click()}>
-                  <Upload size={15} /> Nhập Excel
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  onClick={() => {
-                    setEditStudent(null);
-                    setFormOpen(true);
-                  }}
-                >
-                  <Plus size={15} /> Thêm học viên
-                </button>
-              </>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => {
+                  setEditStudent(null);
+                  setFormOpen(true);
+                }}
+              >
+                <Plus size={15} /> Thêm học viên
+              </button>
             )}
           </div>
         </div>
@@ -535,8 +511,18 @@ function StudentsContent() {
                             <div style={{ fontSize: 13, fontWeight: 700, color: activeEnr.remaining_sessions <= 3 ? 'var(--warning-fg)' : 'inherit', whiteSpace: 'nowrap' }}>
                               Còn {activeEnr.remaining_sessions}/{activeEnr.total_sessions}b
                             </div>
-                            <div style={{ fontSize: 11, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>KT {formatDateVN(activeEnr.expected_end_date)}</div>
+                            <div style={{ fontSize: 11, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                              KT {formatDateVN(activeEnr.expected_end_date)}
+                              {Number(activeEnr.package_no || 1) === 1 && ' • Gói đầu'}
+                            </div>
                             <div className="progress-track" style={{ marginTop: 4 }}><div className="progress-fill" style={{ width: `${pct}%` }} /></div>
+                            {!isTeacher && activeEnr.renewal_status && (
+                              <div style={{ marginTop: 4 }}>
+                                <span className={`badge ${getRenewalStatusMeta(activeEnr.renewal_status).badgeClass}`} style={{ fontSize: 10.5 }}>
+                                  {getRenewalStatusMeta(activeEnr.renewal_status).shortLabel}
+                                </span>
+                              </div>
+                            )}
                             {extraEnrs.length > 0 && (
                               <div style={{ fontSize: 11, color: 'var(--primary)', marginTop: 4, whiteSpace: 'nowrap' }}>
                                 Tổng {activeEnrs.length} khóa: <strong>{activeEnrs.reduce((sum, x) => sum + Number(x.remaining_sessions || 0), 0)}b</strong>
@@ -585,8 +571,18 @@ function StudentsContent() {
                           )}
                           {perms.canManageStudents && (
                             <>
+                              {activeEnr && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  title="Báo khóa học gói đầu & hỏi PH gia hạn"
+                                  onClick={() => setRenewalModalTarget({ student: s, enrollment: activeEnr })}
+                                >
+                                  <BellRing size={13} /> {Number(activeEnr.package_no || 1) === 1 ? 'Báo gói đầu' : 'Gia hạn'}
+                                </button>
+                              )}
                               <button type="button" className="btn btn-sm" onClick={() => { setEditStudent(s); setFormOpen(true); }}>Sửa</button>
-                              <button type="button" className="btn btn-sm" onClick={() => setEnrollTarget(s)}>+ Khóa</button>
+                              <button type="button" className="btn btn-sm" onClick={() => { setRenewPreset(null); setEnrollTarget(s); }}>+ Khóa</button>
                             </>
                           )}
                         </div>
@@ -604,8 +600,20 @@ function StudentsContent() {
           open={Boolean(enrollTarget)}
           studentId={enrollTarget?.id}
           studentName={enrollTarget?.full_name}
-          onClose={() => setEnrollTarget(null)}
+          presetEnrollment={renewPreset}
+          onClose={() => { setEnrollTarget(null); setRenewPreset(null); }}
           onSaved={load}
+        />
+        <FirstPackageRenewalModal
+          open={Boolean(renewalModalTarget)}
+          enrollment={renewalModalTarget?.enrollment}
+          student={renewalModalTarget?.student}
+          onClose={() => setRenewalModalTarget(null)}
+          onSaved={load}
+          onOpenRenew={(enr) => {
+            setRenewPreset(enr);
+            setEnrollTarget(renewalModalTarget?.student || null);
+          }}
         />
       </div>
     </>

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Plus } from 'lucide-react';
 import { AppShell, apiJson, useApp } from '../../components/AppShell';
+import { ExcelModuleActions } from '../../components/ExcelModuleActions';
 import { DeptBadge, ModalDialog } from '../../components/UiPrimitives';
 import { formatDateVN, formatMoney } from '../../lib/format';
 
@@ -56,9 +57,18 @@ function CoursesContent() {
           <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>Bảng giá khóa học chuẩn (Piano, Guitar, Trống, Thanh nhạc, Violin...)</span>
         </div>
         {perms.canManageCourses && (
-          <button type="button" className="btn btn-sm btn-primary" onClick={() => setModalCourse(null)}>
-            <Plus size={15} /> Thêm khóa học
-          </button>
+          <div className="row-actions">
+            <ExcelModuleActions
+              moduleKey="courses"
+              onImported={async () => {
+                await refreshMeta();
+                await load();
+              }}
+            />
+            <button type="button" className="btn btn-sm btn-primary" onClick={() => setModalCourse(null)}>
+              <Plus size={15} /> Thêm khóa học
+            </button>
+          </div>
         )}
       </div>
 
@@ -68,7 +78,7 @@ function CoursesContent() {
       </div>
 
       <div style={{ marginBottom: 14, padding: '10px 14px', borderRadius: 10, background: 'var(--bg-subtle)', fontSize: 13, color: 'var(--text-secondary)' }}>
-        <strong>Xử lý học viên vào giữa khóa (khi bấm <code>+ Khóa</code> ở trang Học viên):</strong> Hỗ trợ cả <strong>Cách 1</strong> (ghép lớp đang chạy &amp; chỉ đóng tiền số buổi còn lại để kết thúc cùng lớp) và <strong>Cách 2</strong> (ghép ca nhưng đóng trọn gói tính từ ngày vào học để học nối tiếp).
+        <strong>Quy tắc học viên Nhóm vào sau (Ghép xen nhóm đang học):</strong> Khi tạo học viên mới hoặc bấm <code>+ Khóa</code> và chọn <strong>Ghép xen vào nhóm đang học</strong>, học viên tự nhận chung GV, phòng, thứ và giờ của nhóm nhưng <strong>số buổi &amp; ngày kết thúc luôn được tính đủ theo đúng gói buổi riêng của học viên tính lên từ ngày vào học</strong> (không bị trừ các buổi nhóm đã học trước đó).
       </div>
 
       <div className="toolbar">

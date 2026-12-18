@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { CalendarClock, ExternalLink, Plus } from 'lucide-react';
 import { AppShell, apiJson, useApp } from '../../components/AppShell';
+import { ExcelModuleActions } from '../../components/ExcelModuleActions';
 import { AttendanceBadge, DeptBadge, ModalDialog } from '../../components/UiPrimitives';
 import { EditEnrollmentModal } from '../../components/CenterModals';
 import { PrintPageButton } from '../../components/PrintButton';
@@ -335,6 +336,18 @@ function HolidaysModal({ open, onClose, onChanged }) {
 
   return (
     <ModalDialog open={open} title="Quản lý Ngày lễ / Nghỉ toàn trung tâm" onClose={onClose} maxWidth={560}>
+      <div className="row-actions" style={{ marginBottom: 12, padding: '8px 10px', borderRadius: 8, background: 'var(--bg-subtle)', justifyContent: 'space-between', alignItems: 'center' }}>
+        <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Nhập nhanh nhiều ngày lễ từ Excel (chọn lịch):</span>
+        <div className="row-actions">
+          <ExcelModuleActions
+            moduleKey="holidays"
+            onImported={async () => {
+              await load();
+              onChanged();
+            }}
+          />
+        </div>
+      </div>
       <form onSubmit={add} className="form-grid" style={{ marginBottom: 14 }}>
         <div className="field"><label>Ngày nghỉ</label><input className="input" type="date" required value={date} onChange={(e) => setDate(e.target.value)} /></div>
         <div className="field"><label>Tên dịp lễ *</label><input className="input" required value={name} onChange={(e) => setName(e.target.value)} placeholder="Tết Nguyên Đán, Lễ 30/4..." /></div>

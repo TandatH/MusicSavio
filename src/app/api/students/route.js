@@ -145,6 +145,10 @@ export async function POST(req) {
       excusedCount: 0,
     });
 
+    const joinedExistingGroup = enr.joined_existing_group ? 1 : 0;
+    const groupRefStartDate = joinedExistingGroup ? String(enr.group_ref_start_date || '').slice(0, 10) : '';
+    const isCustomSessions = enr.is_custom_sessions ? 1 : 0;
+
     enrPlan = {
       courseId: course ? course.id : null,
       teacherId,
@@ -155,6 +159,7 @@ export async function POST(req) {
       curriculumName,
       curriculumChangedDate,
       courseName,
+      isCustomSessions,
       totalSessions,
       feePerSession,
       tuitionFee,
@@ -165,6 +170,8 @@ export async function POST(req) {
       room,
       startDate,
       expectedEndDate,
+      joinedExistingGroup,
+      groupRefStartDate,
       createInvoice: enr.create_invoice !== false,
     };
   }
@@ -199,8 +206,8 @@ export async function POST(req) {
           student_id, course_id, teacher_id, branch_id, department, subject, class_format, level,
           curriculum_name, course_name, is_custom_sessions, total_sessions, remaining_sessions,
           fee_per_session, tuition_fee, discount_amount, final_fee, study_days, study_time, room,
-          start_date, expected_end_date
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          start_date, expected_end_date, package_no, joined_existing_group, group_ref_start_date
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
         newStudentId,
         enrPlan.courseId,
         enrPlan.teacherId,
@@ -211,6 +218,7 @@ export async function POST(req) {
         enrPlan.level,
         enrPlan.curriculumName,
         enrPlan.courseName,
+        enrPlan.isCustomSessions,
         enrPlan.totalSessions,
         enrPlan.totalSessions,
         enrPlan.feePerSession,
@@ -221,16 +229,22 @@ export async function POST(req) {
         enrPlan.studyTime,
         enrPlan.room,
         enrPlan.startDate,
-        enrPlan.expectedEndDate
+        enrPlan.expectedEndDate,
+        enrPlan.joinedExistingGroup,
+        enrPlan.groupRefStartDate
       );
       newEnrollmentId = Number(enrInfo.lastInsertRowid);
+
+      const groupNote = enrPlan.joinedExistingGroup
+        ? ` • Ghép xen nhóm đang học${enrPlan.groupRefStartDate ? ` (nhóm mở ${enrPlan.groupRefStartDate})` : ''} — tính đủ ${enrPlan.totalSessions} buổi riêng từ ngày vào`
+        : '';
 
       await logStudentHistory(tx, {
         studentId: newStudentId,
         enrollmentId: newEnrollmentId,
         changeType: 'Đăng ký khóa',
-        title: `Đăng ký khóa ${enrPlan.courseName}`,
-        detail: `Từ ${enrPlan.startDate} đến ${enrPlan.expectedEndDate} • Lịch ${enrPlan.studyDays} (${enrPlan.studyTime}) • ${enrPlan.totalSessions} buổi`,
+        title: `Đăng ký Gói đầu: ${enrPlan.courseName}`,
+        detail: `Từ ${enrPlan.startDate} đến ${enrPlan.expectedEndDate} • Lịch ${enrPlan.studyDays} (${enrPlan.studyTime}) • ${enrPlan.totalSessions} buổi${groupNote}`,
         changedBy: auth.user.full_name,
       });
 
