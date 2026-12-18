@@ -112,18 +112,34 @@ export async function POST(req) {
   const classFormat = resolvedPiano?.classFormat || body.class_format || (course ? course.class_format : "Cá nhân 30'");
   const branchId = body.branch_id ? Number(body.branch_id) : 1;
 
+  const holidays = (await db.all('SELECT holiday_date FROM holidays WHERE branch_id IS NULL OR branch_id = ?', branchId)).map(
+    (h) => h.holiday_date
+  );
+  const { expectedEndDate } = calculateCourseSchedule({
+    startDate,
+    studyDays,
+    totalSessions,
+    holidays,
+    excusedCount: 0,
+  });
+
   const conflicts = await checkCandidateConflicts({
     student_id: studentId,
     teacher_id: teacherId,
     room,
     study_days: studyDays,
     study_time: studyTime,
+    start_date: startDate,
+    expected_end_date: expectedEndDate,
   });
   const studentOverlap = conflicts.find((c) => c.sameStudent);
   if (studentOverlap) {
+    const endHint = studentOverlap.expected_end_date
+      ? ` (dự kiến kết thúc ${studentOverlap.expected_end_date.split('-').reverse().join('/')}). Nếu gia hạn nối tiếp, hãy chọn ngày bắt đầu sau ngày kết thúc khóa trước.`
+      : '. Vui lòng chọn ngày/giờ khác.';
     return Response.json(
       {
-        error: `Học viên bị trùng lịch với khóa "${studentOverlap.course_name}" (${studentOverlap.study_time}). Vui lòng chọn ngày/giờ khác.`,
+        error: `Học viên bị trùng lịch với khóa "${studentOverlap.course_name}" (${studentOverlap.study_time})${endHint}`,
         conflicts,
       },
       { status: 409 }
@@ -141,17 +157,6 @@ export async function POST(req) {
       { status: 409 }
     );
   }
-
-  const holidays = (await db.all('SELECT holiday_date FROM holidays WHERE branch_id IS NULL OR branch_id = ?', branchId)).map(
-    (h) => h.holiday_date
-  );
-  const { expectedEndDate } = calculateCourseSchedule({
-    startDate,
-    studyDays,
-    totalSessions,
-    holidays,
-    excusedCount: 0,
-  });
 
   const resolvedSubject = resolvedPiano?.subject || body.subject || (course ? course.subject : 'Piano');
   const resolvedLevel = resolvedPiano?.level || body.level || (course ? course.level : '');

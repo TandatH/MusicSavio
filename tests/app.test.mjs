@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as XLSX from 'xlsx';
-import { calculateCourseSchedule, findScheduleConflicts, parseStudyDays } from '../lib/schedule.mjs';
+import { calculateCourseSchedule, findScheduleConflicts, nextStudyDateAfter, parseStudyDays } from '../lib/schedule.mjs';
 import { generateQrSvg } from '../lib/qr.mjs';
 import { buildVietQrPayload } from '../lib/vietqr.mjs';
 import { createSessionToken, hashPassword, resolveEffectivePermissions, ROLE_PERMISSIONS, verifyPassword, verifySessionToken } from '../lib/auth.mjs';
@@ -1369,6 +1369,49 @@ test('Mid-course group join counts full student sessions forward from join date 
     assert.match(msg, /SC1 & SC2_N_24b/);
     assert.match(msg, /3\.500\.000 đ/);
     assert.match(msg, /gia hạn/i);
+
+    // 3. Consecutive renewal package on the SAME student/days/time/room after previous package ends must NOT conflict
+    assert.equal(nextStudyDateAfter('2026-12-28', '2,4'), '2026-12-30');
+    const existingPkg1 = [
+      {
+        id: 2,
+        student_id: 4,
+        student_name: 'Huỳnh Tấn Đạt',
+        course_name: 'SC1 & SC2_N_8b',
+        class_format: 'Nhóm',
+        study_days: '2,4',
+        study_time: '17:00-18:00',
+        teacher_id: 1,
+        room: 'Phòng Piano 1',
+        start_date: '2026-12-02',
+        expected_end_date: '2026-12-28',
+        status: 'Đang học',
+      },
+    ];
+    const noConflictRenewal = findScheduleConflicts(existingPkg1, {
+      student_id: 4,
+      teacher_id: 1,
+      room: 'Phòng Piano 1',
+      study_days: '2,4',
+      study_time: '17:00-18:00',
+      start_date: '2026-12-30',
+      expected_end_date: '2027-03-24',
+    });
+    assert.equal(noConflictRenewal.length, 0);
+
+    // Overlapping date range BEFORE 2026-12-28 MUST still be flagged as sameStudent conflict
+    const realOverlap = findScheduleConflicts(existingPkg1, {
+      student_id: 4,
+      teacher_id: 1,
+      room: 'Phòng Piano 1',
+      study_days: '2,4',
+      study_time: '17:00-18:00',
+      start_date: '2026-12-21',
+      expected_end_date: '2027-03-15',
+    });
+    assert.equal(realOverlap.length, 1);
+    assert.equal(realOverlap[0].sameStudent, true);
+    assert.equal(realOverlap[0].expected_end_date, '2026-12-28');
   } finally {
     closeDb();
     db.close();

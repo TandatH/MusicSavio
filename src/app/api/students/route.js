@@ -115,11 +115,24 @@ export async function POST(req) {
     const curriculumName = resolvedPiano?.curriculumName || rawCurriculum;
     const curriculumChangedDate = enr.curriculum_changed_date || startDate;
 
+    const holidays = (await db.all('SELECT holiday_date FROM holidays WHERE branch_id IS NULL OR branch_id = ?', branchId)).map(
+      (h) => h.holiday_date
+    );
+    const { expectedEndDate } = calculateCourseSchedule({
+      startDate,
+      studyDays,
+      totalSessions,
+      holidays,
+      excusedCount: 0,
+    });
+
     const conflicts = await checkCandidateConflicts({
       teacher_id: teacherId,
       room,
       study_days: studyDays,
       study_time: studyTime,
+      start_date: startDate,
+      expected_end_date: expectedEndDate,
     });
     const hardConflict = conflicts.find(
       (c) => (c.sameTeacher || c.sameRoom) && (isIndividualClassFormat(classFormat) || isIndividualClassFormat(c.class_format))
@@ -133,17 +146,6 @@ export async function POST(req) {
         { status: 409 }
       );
     }
-
-    const holidays = (await db.all('SELECT holiday_date FROM holidays WHERE branch_id IS NULL OR branch_id = ?', branchId)).map(
-      (h) => h.holiday_date
-    );
-    const { expectedEndDate } = calculateCourseSchedule({
-      startDate,
-      studyDays,
-      totalSessions,
-      holidays,
-      excusedCount: 0,
-    });
 
     const joinedExistingGroup = enr.joined_existing_group ? 1 : 0;
     const groupRefStartDate = joinedExistingGroup ? String(enr.group_ref_start_date || '').slice(0, 10) : '';

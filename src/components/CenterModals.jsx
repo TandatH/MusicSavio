@@ -12,6 +12,7 @@ import {
   isGroupClassFormat,
   previewMidGroupJoinPlan,
 } from '../../lib/group-classes.mjs';
+import { nextStudyDateAfter } from '../../lib/schedule.mjs';
 import {
   CLASS_FORMATS,
   PIANO_CURRICULUMS,
@@ -204,11 +205,14 @@ export function StudentFormModal({ open, student, onClose, onSaved }) {
         room: enrForm.room,
         study_days: enrForm.study_days.join(','),
         study_time: enrForm.study_time,
+        start_date: enrForm.start_date,
+        total_sessions: Number(enrForm.total_sessions) || 12,
+        branch_id: form.branch_id || 1,
       },
     })
       .then((res) => setConflicts(res.conflicts || []))
       .catch(() => setConflicts([]));
-  }, [open, isEdit, enrollNow, enrForm.teacher_id, enrForm.room, enrForm.study_days, enrForm.study_time]);
+  }, [open, isEdit, enrollNow, enrForm.teacher_id, enrForm.room, enrForm.study_days, enrForm.study_time, enrForm.start_date, enrForm.total_sessions, form.branch_id]);
 
   const applyAutoCourseVars = (nextCurriculum, nextFormat, nextSessions) => {
     const resolved = resolvePianoCourse({
@@ -990,7 +994,10 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
       setStudyTime(presetEnrollment.study_time || '17:00-18:00');
       setRoom(presetEnrollment.room || 'Phòng Piano 1');
       setBranchId(presetEnrollment.branch_id || 1);
-      setStartDate(todayISO());
+      const suggestedNextStart = presetEnrollment.expected_end_date
+        ? nextStudyDateAfter(presetEnrollment.expected_end_date, presetEnrollment.study_days || '2,4')
+        : '';
+      setStartDate(suggestedNextStart || todayISO());
 
       if (resolved) {
         setCourseId(resolved.courseId ? String(resolved.courseId) : (presetEnrollment.course_id ? String(presetEnrollment.course_id) : ''));
@@ -1048,11 +1055,20 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
     if (!open) return;
     apiJson('/api/enrollments/conflicts', {
       method: 'POST',
-      body: { student_id: studentId || null, teacher_id: teacherId || null, room, study_days: days.join(','), study_time: studyTime },
+      body: {
+        student_id: studentId || null,
+        teacher_id: teacherId || null,
+        room,
+        study_days: days.join(','),
+        study_time: studyTime,
+        start_date: startDate,
+        total_sessions: Number(totalSessions) || 12,
+        branch_id: branchId || 1,
+      },
     })
       .then((res) => setConflicts(res.conflicts || []))
       .catch(() => setConflicts([]));
-  }, [open, studentId, teacherId, room, days, studyTime]);
+  }, [open, studentId, teacherId, room, days, studyTime, startDate, totalSessions, branchId]);
 
   const runningGroups = buildActiveGroupClasses(activeClasses);
   const selectedGroup = runningGroups.find((g) => g.groupKey === selectedGroupKey) || null;
@@ -1767,11 +1783,14 @@ export function EditEnrollmentModal({ enrollment, onClose, onSaved }) {
         room,
         study_days: days.join(','),
         study_time: studyTime,
+        start_date: startDate,
+        total_sessions: Number(totalSessions) || 12,
+        branch_id: enrollment.branch_id || 1,
       },
     })
       .then((res) => setConflicts(res.conflicts || []))
       .catch(() => setConflicts([]));
-  }, [enrollment, status, teacherId, room, days, studyTime]);
+  }, [enrollment, status, teacherId, room, days, studyTime, startDate, totalSessions]);
 
   if (!enrollment) return null;
 

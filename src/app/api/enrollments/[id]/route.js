@@ -1,4 +1,5 @@
 import {
+  calculateCourseSchedule,
   checkCandidateConflicts,
   ensureResolvedPianoCourse,
   getDb,
@@ -78,6 +79,17 @@ export async function PUT(req, { params }) {
   const nextFinalFee = Math.max(0, nextTuitionFee - nextDiscount);
 
   if (nextStatus === 'Đang học') {
+    const nextBranchId = body.branch_id ? Number(body.branch_id) : existing.branch_id;
+    const holidays = (await db.all('SELECT holiday_date FROM holidays WHERE branch_id IS NULL OR branch_id = ?', nextBranchId)).map(
+      (h) => h.holiday_date
+    );
+    const { expectedEndDate: nextExpectedEnd } = calculateCourseSchedule({
+      startDate: nextStart,
+      studyDays: nextDays,
+      totalSessions: nextTotalSessions,
+      holidays,
+      excusedCount: Number(existing.excused_sessions || 0),
+    });
     const conflicts = await checkCandidateConflicts({
       id: enrId,
       student_id: existing.student_id,
@@ -85,12 +97,17 @@ export async function PUT(req, { params }) {
       room: nextRoom,
       study_days: nextDays,
       study_time: nextTime,
+      start_date: nextStart,
+      expected_end_date: nextExpectedEnd,
     });
     const studentOverlap = conflicts.find((c) => c.sameStudent);
     if (studentOverlap) {
+      const endHint = studentOverlap.expected_end_date
+        ? ` (dự kiến kết thúc ${studentOverlap.expected_end_date.split('-').reverse().join('/')}).`
+        : '.';
       return Response.json(
         {
-          error: `Học viên bị trùng lịch với khóa "${studentOverlap.course_name}" (${studentOverlap.study_time}). Vui lòng chọn ngày/giờ khác.`,
+          error: `Học viên bị trùng lịch với khóa "${studentOverlap.course_name}" (${studentOverlap.study_time})${endHint} Vui lòng chọn ngày/giờ khác.`,
           conflicts,
         },
         { status: 409 }
