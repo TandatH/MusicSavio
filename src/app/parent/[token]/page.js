@@ -59,7 +59,7 @@ export default async function ParentPortalPage({ params }) {
             {activeEnr.map((e) => (
               <div key={e.id} style={{ background: 'rgba(255,255,255,0.16)', padding: '10px 14px', borderRadius: 12, flex: 1, minWidth: 210 }}>
                 <div style={{ fontSize: 12, opacity: 0.9 }}>
-                  {e.course_name} {e.level ? `• ${e.level}` : ''}
+                  <strong>{Number(e.package_no || 1) === 1 ? 'Gói đầu' : `Gói ${e.package_no}`}</strong> • {e.course_name} {e.level ? `• ${e.level}` : ''}
                 </div>
                 <div style={{ fontSize: 18, fontWeight: 700 }}>Còn {e.remaining_sessions}/{e.total_sessions} buổi</div>
                 <div style={{ fontSize: 12, opacity: 0.92 }}>
@@ -203,10 +203,6 @@ export default async function ParentPortalPage({ params }) {
           )}
         </div>
       </section>
-
-      {renewalAlertEnrs.map((e) => (
-        <ParentRenewalCard key={`ren-${e.id}`} token={decodeURIComponent(token)} enrollment={e} />
-      ))}
 
       <section className="card" style={{ marginBottom: 14 }}>
         <h2 className="card-title" style={{ marginBottom: 12 }}>Lịch sử các buổi đã học ({attendance.length} buổi)</h2>
