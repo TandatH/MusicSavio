@@ -1420,3 +1420,98 @@ test('Mid-course group join counts full student sessions forward from join date 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Fast native OOXML reader & single-transaction student Excel import handles real-world workbook cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-fast-xlsx-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const prevEnv = process.env.CENTER_DB_PATH;
+  process.env.CENTER_DB_PATH = dbPath;
+  closeDb();
+
+  const db = initDatabase(dbPath);
+  try {
+    db.exec('DELETE FROM invoices; DELETE FROM curriculum_history; DELETE FROM enrollments; DELETE FROM students; DELETE FROM teachers;');
+    const prodTeachers = [
+      ['Sr Mỹ Anh', 'Sr Mỹ Anh'],
+      ['Sr Thúy Hà', 'Sr Thúy Hà'],
+      ['Ngọc Bích', 'Sr Ngọc Bích'],
+      ['Cô Hưởng', 'Cô Hưởng'],
+      ['Thầy Khoa', 'Thầy Khoa'],
+      ['Thầy Khôi', 'Thầy Khôi'],
+      ['Sr Kim Loan', 'Sr Kim Loan'],
+    ];
+    for (const [full, short] of prodTeachers) {
+      db.prepare('INSERT INTO teachers (full_name, short_name, department, branch_id) VALUES (?, ?, ?, 1)').run(full, short, 'Âm nhạc');
+    }
+    await ensurePianoCatalogSynced(db, { force: true });
+
+    const tplBuf = await buildTemplateWorkbookBuffer('students');
+    const wb = XLSX.read(tplBuf, { type: 'buffer' });
+    const ws = wb.Sheets['DS HỌC VIÊN'];
+
+    const rows = [
+      [5, 'An', 'Trần Hồng An', 42129, 2015, 'Chị Ngọc', 977717300, 'Piano', 'Adv 3B', 'CB2', 'Nhóm', 'Nam', '', 'Cô Hưởng', '2,4', '19:00-20:00', 'CB2 & CB3_N_24b', 157500, 24, 3780000, 46384],
+      [6, 'An', 'Nguyễn Cát Bảo  An', 44178, 2020, 'Chị Hoàn ', '0975 533 908', 'Piano', 'Adv 1', 'SC2', 'Nhóm', 'Nữ', 'Công giáo', 'Thầy Khoa', '2,4', '18:00-19:00', 'SC1 & SC2_N_24b', 145833, 24, 3500000, 46384],
+      [7, 'An', 'Tô Nhã An', 42402, 2016, ' AnhTô Bình', 933639456, 'Piano', 'Adv 1', 'SC2', 'Nhóm', 'Nữ', 'Công giáo', 'Minh Khôi', '2,4', '19:00-20:00', 'SC1 & SC2_N_24b', 145833, 24, 3500000, 46386],
+      [8, 'An', 'Lê Nguyễn Khánh An', 42696, 2016, 'Chị Thủy', 987152598, 'Piano', 'Acc 1A', 'SC1', 'Nhóm', 'Nữ', 'Công giáo', 'Cô Hưởng', '3,5', '18:00-19:00', 'SC1 & SC2_N_24b', 145833, 24, 3500000, 46385],
+      [9, 'An', 'Nguyễn Minh  An', 42797, 2017, ' Chị Mai Hương ', 989250709, 'Piano', 'Adv 1', 'SC2', 'Nhóm', 'Nữ', '', 'Cô Thiện', '3,5', '19:00-20:00', 'SC1 & SC2_N_24b', 145833, 24, 3500000, 46378],
+      [10, 'An', 'Khuất Hà An', 43416, 2018, ' Chị Tuyết Hậu', 985149596, 'Piano', 'Adv 2B', 'SC3', 'Nhóm', 'Nữ', 'Công giáo', 'Cô Hưởng', '3,5', '19:00-20:00', 'SC3 & CB1_N_24b', 152083, 24, 3650000, 46385],
+    ];
+    for (const [r, short, full, dob, year, parent, phone, subj, curr, lvl, fmt, gender, rel, teacher, days, time, course, perSess, sess, tuition, start] of rows) {
+      ws[`A${r}`] = { t: 'n', v: r - 4 };
+      ws[`B${r}`] = { t: 's', v: short };
+      ws[`C${r}`] = { t: 's', v: full };
+      ws[`D${r}`] = { t: 'n', v: dob };
+      ws[`E${r}`] = { t: 'n', v: year };
+      ws[`F${r}`] = { t: 's', v: parent };
+      ws[`G${r}`] = typeof phone === 'number' ? { t: 'n', v: phone } : { t: 's', v: phone };
+      ws[`H${r}`] = { t: 's', v: subj };
+      ws[`I${r}`] = { t: 's', v: curr };
+      ws[`J${r}`] = { t: 's', v: lvl };
+      ws[`K${r}`] = { t: 's', v: fmt };
+      ws[`M${r}`] = { t: 's', v: rel };
+      ws[`N${r}`] = { t: 's', v: gender };
+      ws[`O${r}`] = { t: 's', v: teacher };
+      ws[`P${r}`] = { t: 's', v: days };
+      ws[`Q${r}`] = { t: 's', v: time };
+      ws[`R${r}`] = { t: 's', v: course };
+      ws[`S${r}`] = { t: 'n', v: perSess };
+      ws[`T${r}`] = { t: 'n', v: sess };
+      ws[`U${r}`] = { t: 'n', v: tuition };
+      ws[`V${r}`] = { t: 'n', v: start };
+    }
+
+    const userBuf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx', compression: true });
+    const res = await importStudentsFromExcelBuffer(userBuf, { module: 'students', allowTeachers: true });
+    assert.equal(res.importedStudents, 6);
+    assert.equal(res.importedEnrollments, 6);
+    assert.ok(Array.isArray(res.warnings) && res.warnings.some((w) => w.includes('Cô Thiện')));
+
+    const imported = db.prepare(`
+      SELECT s.code, s.full_name, s.dob, s.parent_phone, e.course_name, e.level, e.final_fee, e.study_days, e.study_time, e.start_date, t.short_name as teacher_name
+      FROM students s
+      LEFT JOIN enrollments e ON e.student_id = s.id
+      LEFT JOIN teachers t ON t.id = e.teacher_id
+      ORDER BY s.id ASC
+    `).all();
+    assert.equal(imported.length, 6);
+    assert.equal(imported[0].full_name, 'Trần Hồng An');
+    assert.equal(imported[0].course_name, 'CB2 & CB3_N_24b');
+    assert.equal(imported[0].final_fee, 3780000);
+    assert.equal(imported[0].teacher_name, 'Cô Hưởng');
+    assert.equal(imported[1].full_name, 'Nguyễn Cát Bảo An');
+    assert.equal(imported[1].dob, '2020-12-13');
+    assert.equal(imported[1].parent_phone, '0975533908');
+    assert.equal(imported[2].teacher_name, 'Thầy Khôi');
+    assert.equal(imported[3].parent_phone, '0987152598');
+    assert.equal(imported[4].full_name, 'Nguyễn Minh An');
+    assert.equal(imported[4].teacher_name, null);
+    assert.equal(imported[5].course_name, 'SC3 & CB1_N_24b');
+  } finally {
+    closeDb();
+    db.close();
+    if (prevEnv === undefined) delete process.env.CENTER_DB_PATH;
+    else process.env.CENTER_DB_PATH = prevEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

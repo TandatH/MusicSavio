@@ -67,7 +67,8 @@ export function AppShell({ title, children }) {
   const toast = useCallback((message, type = 'info') => {
     const id = Date.now() + Math.random();
     setToasts((prev) => [...prev, { id, message, type }]);
-    setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 3400);
+    const duration = type === 'error' || type === 'warning' ? 7000 : 3800;
+    setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), duration);
   }, []);
 
   const refreshMeta = useCallback(async () => {

@@ -40,6 +40,7 @@ import {
   buildModuleTemplateWorkbook,
   normalizeTemplateModule,
 } from '../../lib/excel-templates.mjs';
+import { openFastXlsxWorkbook } from '../../lib/xlsx-fast-read.mjs';
 import { applyStudentFiltersAndSort, getPrimaryEnrollment } from './student-view.mjs';
 
 export {
@@ -1385,14 +1386,107 @@ function pickCol(rowObj, prefixes) {
   return '';
 }
 
+function parseMoneyNumber(val) {
+  if (typeof val === 'number') return Number.isFinite(val) ? Math.round(val) : 0;
+  const s = String(val ?? '').trim();
+  if (!s) return 0;
+  const cleaned = s.replace(/[^\d.-]/g, '');
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? Math.round(n) : 0;
+}
+
+function stripTeacherHonorific(name) {
+  return String(name || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+    .replace(/^(cô|thầy|thay|co|sr\.?|sơ|so|gv\.?|th\.?)\s+/i, '')
+    .trim();
+}
+
+function matchTeacherByName(teachers, rawText) {
+  const norm = String(rawText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!norm) return null;
+  const exact = teachers.find(
+    (t) =>
+      String(t.short_name || '').replace(/\s+/g, ' ').trim().toLowerCase() === norm ||
+      String(t.full_name || '').replace(/\s+/g, ' ').trim().toLowerCase() === norm
+  );
+  if (exact) return exact;
+
+  const strippedInput = stripTeacherHonorific(norm);
+  if (!strippedInput) return null;
+  const strippedMatches = teachers.filter((t) => {
+    const sShort = stripTeacherHonorific(t.short_name);
+    const sFull = stripTeacherHonorific(t.full_name);
+    return (
+      sShort === strippedInput ||
+      sFull === strippedInput ||
+      (sShort.length >= 2 && strippedInput.endsWith(` ${sShort}`)) ||
+      (strippedInput.length >= 2 && sFull.endsWith(` ${strippedInput}`))
+    );
+  });
+  return strippedMatches.length === 1 ? strippedMatches[0] : null;
+}
+
+async function createCodeGenerator(db, table, col, prefix) {
+  const rows = await db.all(`SELECT ${col} as code FROM ${table} WHERE ${col} LIKE ?`, `${prefix}%`);
+  let maxNum = 0;
+  const existing = new Set();
+  for (const r of rows) {
+    const code = String(r.code || '');
+    existing.add(code);
+    if (code.startsWith(prefix)) {
+      const suffix = code.slice(prefix.length);
+      if (/^\d+$/.test(suffix)) {
+        const n = Number(suffix);
+        if (n > maxNum) maxNum = n;
+      }
+    }
+  }
+  return () => {
+    let num = maxNum + 1;
+    let candidate = `${prefix}${String(num).padStart(3, '0')}`;
+    while (existing.has(candidate)) {
+      num += 1;
+      candidate = `${prefix}${String(num).padStart(3, '0')}`;
+    }
+    maxNum = num;
+    existing.add(candidate);
+    return candidate;
+  };
+}
+
+function openExcelWorkbookForImport(buffer) {
+  try {
+    const fast = openFastXlsxWorkbook(buffer);
+    if (fast && fast.sheetNames.length > 0) return fast;
+  } catch {
+    // Fall back to SheetJS below for non-standard/legacy Excel files
+  }
+  const wb = XLSX.read(buffer, {
+    type: 'buffer',
+    cellStyles: false,
+    cellHTML: false,
+    cellNF: false,
+    bookVBA: false,
+  });
+  return {
+    sheetNames: wb.SheetNames || [],
+    getSheetMatrix: (name) => {
+      const ws = wb.Sheets[name];
+      return ws ? XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' }) : null;
+    },
+  };
+}
+
 function readSheetObjects(wb, sheetNames, { requiredHeaderHints = null } = {}) {
   const tried = new Set();
   for (const name of sheetNames) {
     if (!name || tried.has(name)) continue;
     tried.add(name);
-    const ws = wb.Sheets[name];
-    if (!ws) continue;
-    const matrix = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+    const matrix = wb.getSheetMatrix(name);
+    if (!matrix || !matrix.length) continue;
     let headerIdx = -1;
     for (let i = 0; i < Math.min(matrix.length, 8); i++) {
       const cells = (matrix[i] || [])
@@ -1439,8 +1533,7 @@ function readSheetObjects(wb, sheetNames, { requiredHeaderHints = null } = {}) {
 export async function importStudentsFromExcelBuffer(buffer, options = {}) {
   const { allowTeachers = true, module: requestedModule = 'all' } = options;
   const targetModule = normalizeTemplateModule(requestedModule);
-  const db = await getDb();
-  const wb = XLSX.read(buffer, { type: 'buffer' });
+  const wb = openExcelWorkbookForImport(buffer);
   const summary = {
     module: targetModule,
     importedStudents: 0,
@@ -1451,26 +1544,89 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
     importedHolidays: 0,
     importedLeads: 0,
     skipped: 0,
-    sheetName: wb.SheetNames[0] || '',
+    warnings: [],
+    sheetName: wb.sheetNames[0] || '',
   };
 
   const shouldRun = (modKey) => targetModule === 'all' || targetModule === modKey;
-  const firstVisibleSheet = wb.SheetNames.find((n) => n !== 'TRA CỨU' && n !== 'NHẬP KHÓA HỌC') || wb.SheetNames[0];
+  const firstVisibleSheet = wb.sheetNames.find((n) => n !== 'TRA CỨU' && n !== 'NHẬP KHÓA HỌC') || wb.sheetNames[0];
 
-  // 1. Import KHÓA HỌC
-  if (shouldRun('courses')) {
-    const khSheet = readSheetObjects(
-      wb,
-      targetModule === 'courses' ? ['KHÓA HỌC', 'KHOA HOC', firstVisibleSheet] : ['KHÓA HỌC', 'KHOA HOC'],
-      targetModule === 'courses' ? { requiredHeaderHints: ['TÊN KHÓA HỌC', 'TÊN KHOÁ HỌC'] } : {}
-    );
-    if (targetModule === 'courses' && !khSheet) {
-      throw new Error("File Excel không đúng mẫu Khóa học (không tìm thấy sheet 'KHÓA HỌC' hoặc cột 'TÊN KHÓA HỌC'). Vui lòng tải đúng File mẫu Khóa học.");
-    }
+  // Parse requested sheets BEFORE opening DB transaction so CPU/XML work never holds a DB connection
+  const khSheet = shouldRun('courses')
+    ? readSheetObjects(
+        wb,
+        targetModule === 'courses' ? ['KHÓA HỌC', 'KHOA HOC', firstVisibleSheet] : ['KHÓA HỌC', 'KHOA HOC'],
+        targetModule === 'courses' ? { requiredHeaderHints: ['TÊN KHÓA HỌC', 'TÊN KHOÁ HỌC'] } : {}
+      )
+    : null;
+  if (targetModule === 'courses' && !khSheet) {
+    throw new Error("File Excel không đúng mẫu Khóa học (không tìm thấy sheet 'KHÓA HỌC' hoặc cột 'TÊN KHÓA HỌC'). Vui lòng tải đúng File mẫu Khóa học.");
+  }
+
+  const gvSheet = shouldRun('teachers') && (allowTeachers || targetModule === 'teachers')
+    ? readSheetObjects(
+        wb,
+        targetModule === 'teachers' ? ['GIÁO VIÊN', 'GIAO VIEN', firstVisibleSheet] : ['GIÁO VIÊN', 'GIAO VIEN'],
+        targetModule === 'teachers' ? { requiredHeaderHints: ['TÊN GỌI', 'TÊN GV', 'MỨC LƯƠNG'] } : {}
+      )
+    : null;
+  if (targetModule === 'teachers' && !gvSheet) {
+    throw new Error("File Excel không đúng mẫu Giáo viên (không tìm thấy sheet 'GIÁO VIÊN' hoặc cột 'HỌ VÀ TÊN' / 'TÊN GỌI'). Vui lòng tải đúng File mẫu Giáo viên.");
+  }
+
+  const gtSheet = shouldRun('curriculums')
+    ? readSheetObjects(
+        wb,
+        targetModule === 'curriculums' ? ['GIÁO TRÌNH', 'GIAO TRINH', firstVisibleSheet] : ['GIÁO TRÌNH', 'GIAO TRINH'],
+        targetModule === 'curriculums' ? { requiredHeaderHints: ['TÊN HỌC CỤ'] } : {}
+      )
+    : null;
+  if (targetModule === 'curriculums' && !gtSheet) {
+    throw new Error("File Excel không đúng mẫu Kho Giáo trình (không tìm thấy sheet 'GIÁO TRÌNH' hoặc cột 'TÊN HỌC CỤ / GIÁO TRÌNH'). Vui lòng tải đúng File mẫu Kho Giáo trình.");
+  }
+
+  const hlSheet = shouldRun('holidays')
+    ? readSheetObjects(
+        wb,
+        targetModule === 'holidays' ? ['NGÀY LỄ NGHỈ', 'NGAY LE NGHI', firstVisibleSheet] : ['NGÀY LỄ NGHỈ', 'NGAY LE NGHI'],
+        targetModule === 'holidays' ? { requiredHeaderHints: ['NGÀY NGHỈ'] } : {}
+      )
+    : null;
+  if (targetModule === 'holidays' && !hlSheet) {
+    throw new Error("File Excel không đúng mẫu Ngày lễ nghỉ (không tìm thấy sheet 'NGÀY LỄ NGHỈ' hoặc cột 'NGÀY NGHỈ'). Vui lòng tải đúng File mẫu Ngày lễ nghỉ.");
+  }
+
+  const leadSheet = shouldRun('leads')
+    ? readSheetObjects(
+        wb,
+        targetModule === 'leads' ? ['KHÁCH HỌC THỬ', 'KHACH HOC THU', 'LEADS', firstVisibleSheet] : ['KHÁCH HỌC THỬ', 'KHACH HOC THU'],
+        targetModule === 'leads' ? { requiredHeaderHints: ['HỌ TÊN KHÁCH', 'KHÓA HỌC QUAN TÂM'] } : {}
+      )
+    : null;
+  if (targetModule === 'leads' && !leadSheet) {
+    throw new Error("File Excel không đúng mẫu Khách học thử (không tìm thấy sheet 'KHÁCH HỌC THỬ' hoặc cột 'HỌ TÊN KHÁCH / PHỤ HUYNH'). Vui lòng tải đúng File mẫu Khách học thử.");
+  }
+
+  const hvSheet = shouldRun('students')
+    ? readSheetObjects(
+        wb,
+        ['DS HỌC VIÊN', 'DS HỌC VIÊN Full', firstVisibleSheet],
+        targetModule === 'students' ? { requiredHeaderHints: ['HỌ VÀ TÊN HV', 'TÊN PHỤ HUYNH', 'GIÁO TRÌNH'] } : {}
+      )
+    : null;
+  if (targetModule === 'students' && !hvSheet) {
+    throw new Error("File Excel không đúng mẫu Học viên (không tìm thấy sheet 'DS HỌC VIÊN' hoặc cột 'HỌ VÀ TÊN HV'). Vui lòng tải đúng File mẫu Học viên.");
+  }
+
+  const db = await getDb();
+
+  // Execute all DB writes inside a SINGLE transaction (1 Postgres connection instead of 60+ connections!)
+  await db.transaction(async (tx) => {
+    // 1. Import KHÓA HỌC
     if (khSheet) {
       if (targetModule === 'courses') summary.sheetName = khSheet.name;
       const existingCourseKeys = new Set(
-        (await db.all('SELECT name FROM courses')).map((c) => String(c.name || '').replace(/\s+/g, ' ').trim().toLowerCase())
+        (await tx.all('SELECT name FROM courses')).map((c) => String(c.name || '').replace(/\s+/g, ' ').trim().toLowerCase())
       );
       const legacyKeys = new Set([
         ...Object.keys(LEGACY_TO_OFFICIAL_COURSE_MAP).map((k) => k.replace(/\s+/g, ' ').trim().toLowerCase()),
@@ -1489,9 +1645,9 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
         const fmt = String(pickCol(r, ['HÌNH THỨC']) || (name.includes('2HV') ? '2HV' : name.includes('Nhóm') ? 'Nhóm' : 'Cá nhân')).trim();
         const lvl = String(pickCol(r, ['TRÌNH ĐỘ']) || '').trim();
         const sess = Math.max(1, Number(pickCol(r, ['SỐ BUỔI'])) || 12);
-        const price = Math.max(0, Number(pickCol(r, ['GIÁ KHÓA HỌC', 'GIÁ KHOÁ HỌC'])) || 0);
+        const price = Math.max(0, parseMoneyNumber(pickCol(r, ['GIÁ KHÓA HỌC', 'GIÁ KHOÁ HỌC'])));
         const dur = Math.max(15, Number(pickCol(r, ['THỜI LƯỢNG'])) || 60);
-        await db.run(
+        await tx.run(
           'INSERT INTO courses (name, department, subject, class_format, level, sessions_count, price, duration_minutes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
           name, dept, subj, fmt, lvl, sess, price, dur
         );
@@ -1499,36 +1655,30 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
         summary.importedCourses += 1;
       }
     }
-  }
 
-  // 2. Import GIÁO VIÊN
-  if (shouldRun('teachers') && (allowTeachers || targetModule === 'teachers')) {
-    const gvSheet = readSheetObjects(
-      wb,
-      targetModule === 'teachers' ? ['GIÁO VIÊN', 'GIAO VIEN', firstVisibleSheet] : ['GIÁO VIÊN', 'GIAO VIEN'],
-      targetModule === 'teachers' ? { requiredHeaderHints: ['TÊN GỌI', 'TÊN GV', 'MỨC LƯƠNG'] } : {}
-    );
-    if (targetModule === 'teachers' && !gvSheet) {
-      throw new Error("File Excel không đúng mẫu Giáo viên (không tìm thấy sheet 'GIÁO VIÊN' hoặc cột 'HỌ VÀ TÊN' / 'TÊN GỌI'). Vui lòng tải đúng File mẫu Giáo viên.");
-    }
+    // 2. Import GIÁO VIÊN
     if (gvSheet) {
       if (targetModule === 'teachers') summary.sheetName = gvSheet.name;
-      const branches = await db.all('SELECT id, name FROM branches');
+      const branches = await tx.all('SELECT id, name FROM branches');
+      const existingTeachers = await tx.all('SELECT full_name, short_name FROM teachers');
+      const existingTeacherKeys = new Set();
+      for (const t of existingTeachers) {
+        if (t.full_name) existingTeacherKeys.add(String(t.full_name).trim().toLowerCase());
+        if (t.short_name) existingTeacherKeys.add(String(t.short_name).trim().toLowerCase());
+      }
       for (const r of gvSheet.rows) {
-        const fullName = String(pickCol(r, ['HỌ VÀ TÊN'])).trim();
-        const shortName = String(pickCol(r, ['TÊN GỌI', 'TÊN GV']) || fullName).trim();
+        const fullName = String(pickCol(r, ['HỌ VÀ TÊN'])).replace(/\s+/g, ' ').trim();
+        const shortName = String(pickCol(r, ['TÊN GỌI', 'TÊN GV']) || fullName).replace(/\s+/g, ' ').trim();
         if (!fullName) continue;
-        const exists = await db.get('SELECT id FROM teachers WHERE full_name = ? OR short_name = ?', fullName, shortName);
-        if (exists) {
+        if (existingTeacherKeys.has(fullName.toLowerCase()) || existingTeacherKeys.has(shortName.toLowerCase())) {
           if (targetModule === 'teachers') summary.skipped += 1;
           continue;
         }
         const dept = String(pickCol(r, ['PHÂN MÔN']) || 'Âm nhạc').trim();
-        const rateRaw = String(pickCol(r, ['MỨC LƯƠNG', 'ĐƠN GIÁ']) || '80000').replace(/[^\d]/g, '');
-        const rate = Number(rateRaw) || 80000;
+        const rate = parseMoneyNumber(pickCol(r, ['MỨC LƯƠNG', 'ĐƠN GIÁ'])) || 80000;
         const branchText = String(pickCol(r, ['CƠ SỞ']) || '').trim().toLowerCase();
         const branch = branches.find((b) => branchText && b.name.toLowerCase().includes(branchText)) || branches[0];
-        await db.run(
+        await tx.run(
           'INSERT INTO teachers (full_name, short_name, department, subjects, phone, email, work_days, periods_note, pay_type, rate_amount, work_history, branch_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           fullName,
           shortName,
@@ -1543,25 +1693,17 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
           String(pickCol(r, ['LỊCH SỬ LÀM VIỆC']) || '').trim(),
           branch ? branch.id : 1
         );
+        existingTeacherKeys.add(fullName.toLowerCase());
+        existingTeacherKeys.add(shortName.toLowerCase());
         summary.importedTeachers += 1;
       }
     }
-  }
 
-  // 3. Import GIÁO TRÌNH
-  if (shouldRun('curriculums')) {
-    const gtSheet = readSheetObjects(
-      wb,
-      targetModule === 'curriculums' ? ['GIÁO TRÌNH', 'GIAO TRINH', firstVisibleSheet] : ['GIÁO TRÌNH', 'GIAO TRINH'],
-      targetModule === 'curriculums' ? { requiredHeaderHints: ['TÊN HỌC CỤ'] } : {}
-    );
-    if (targetModule === 'curriculums' && !gtSheet) {
-      throw new Error("File Excel không đúng mẫu Kho Giáo trình (không tìm thấy sheet 'GIÁO TRÌNH' hoặc cột 'TÊN HỌC CỤ / GIÁO TRÌNH'). Vui lòng tải đúng File mẫu Kho Giáo trình.");
-    }
+    // 3. Import GIÁO TRÌNH
     if (gtSheet) {
       if (targetModule === 'curriculums') summary.sheetName = gtSheet.name;
       const normCurrKey = (s) => String(s || '').replace(/\s+/g, '').toLowerCase();
-      const existingCurrKeys = new Set((await db.all('SELECT name FROM curriculums')).map((c) => normCurrKey(c.name)));
+      const existingCurrKeys = new Set((await tx.all('SELECT name FROM curriculums')).map((c) => normCurrKey(c.name)));
       for (const r of gtSheet.rows) {
         const name = String(pickCol(r, ['TÊN HỌC CỤ'])).replace(/\s+/g, ' ').trim();
         if (!name) continue;
@@ -1575,13 +1717,13 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
         const rawStock = pickCol(r, ['TỒN KHO']);
         const stock = rawStock !== '' && !Number.isNaN(Number(rawStock)) ? Math.max(0, Number(rawStock)) : Math.max(0, qtyIn - qtySold);
         const importDate = normalizeDateFlexible(pickCol(r, ['NGÀY NHẬP', 'NGÀY'])) || todayISO();
-        await db.run(
+        await tx.run(
           'INSERT INTO curriculums (name, department, import_date, cost_price, sell_price, qty_in, qty_sold, stock, min_stock, branch_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 5, ?)',
           name,
           String(pickCol(r, ['PHÂN MÔN']) || 'Âm nhạc').trim(),
           importDate,
-          Number(pickCol(r, ['GIÁ NHẬP'])) || 0,
-          Number(pickCol(r, ['GIÁ BÁN'])) || 0,
+          parseMoneyNumber(pickCol(r, ['GIÁ NHẬP'])),
+          parseMoneyNumber(pickCol(r, ['GIÁ BÁN'])),
           qtyIn,
           qtySold,
           stock,
@@ -1591,22 +1733,12 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
         summary.importedCurriculums += 1;
       }
     }
-  }
 
-  // 4. Import NGÀY LỄ NGHỈ
-  if (shouldRun('holidays')) {
-    const hlSheet = readSheetObjects(
-      wb,
-      targetModule === 'holidays' ? ['NGÀY LỄ NGHỈ', 'NGAY LE NGHI', firstVisibleSheet] : ['NGÀY LỄ NGHỈ', 'NGAY LE NGHI'],
-      targetModule === 'holidays' ? { requiredHeaderHints: ['NGÀY NGHỈ'] } : {}
-    );
-    if (targetModule === 'holidays' && !hlSheet) {
-      throw new Error("File Excel không đúng mẫu Ngày lễ nghỉ (không tìm thấy sheet 'NGÀY LỄ NGHỈ' hoặc cột 'NGÀY NGHỈ'). Vui lòng tải đúng File mẫu Ngày lễ nghỉ.");
-    }
+    // 4. Import NGÀY LỄ NGHỈ
     if (hlSheet) {
       if (targetModule === 'holidays') summary.sheetName = hlSheet.name;
-      const branches = await db.all('SELECT id, name FROM branches');
-      const existingDates = new Set((await db.all('SELECT holiday_date FROM holidays')).map((h) => String(h.holiday_date).slice(0, 10)));
+      const branches = await tx.all('SELECT id, name FROM branches');
+      const existingDates = new Set((await tx.all('SELECT holiday_date FROM holidays')).map((h) => String(h.holiday_date).slice(0, 10)));
       for (const r of hlSheet.rows) {
         const d = normalizeDateFlexible(pickCol(r, ['NGÀY NGHỈ']));
         const nm = String(pickCol(r, ['TÊN DỊP LỄ']) || '').trim();
@@ -1619,7 +1751,7 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
         const matchedBranch = brText && brText !== 'tất cả'
           ? branches.find((b) => b.name.toLowerCase().includes(brText))
           : null;
-        await db.run(
+        await tx.run(
           'INSERT INTO holidays (holiday_date, name, branch_id) VALUES (?, ?, ?) ON CONFLICT (holiday_date) DO NOTHING',
           d,
           nm,
@@ -1629,31 +1761,21 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
         summary.importedHolidays += 1;
       }
       if (summary.importedHolidays > 0) {
-        await recalculateAllActiveEnrollments(db);
+        await recalculateAllActiveEnrollments(tx);
       }
     }
-  }
 
-  // 5. Import KHÁCH HỌC THỬ (Leads)
-  if (shouldRun('leads')) {
-    const leadSheet = readSheetObjects(
-      wb,
-      targetModule === 'leads' ? ['KHÁCH HỌC THỬ', 'KHACH HOC THU', 'LEADS', firstVisibleSheet] : ['KHÁCH HỌC THỬ', 'KHACH HOC THU'],
-      targetModule === 'leads' ? { requiredHeaderHints: ['HỌ TÊN KHÁCH', 'KHÓA HỌC QUAN TÂM'] } : {}
-    );
-    if (targetModule === 'leads' && !leadSheet) {
-      throw new Error("File Excel không đúng mẫu Khách học thử (không tìm thấy sheet 'KHÁCH HỌC THỬ' hoặc cột 'HỌ TÊN KHÁCH / PHỤ HUYNH'). Vui lòng tải đúng File mẫu Khách học thử.");
-    }
+    // 5. Import KHÁCH HỌC THỬ (Leads)
     if (leadSheet) {
       if (targetModule === 'leads') summary.sheetName = leadSheet.name;
       const existingLeads = new Set(
-        (await db.all('SELECT name, phone FROM leads')).map(
+        (await tx.all('SELECT name, phone FROM leads')).map(
           (l) => `${String(l.name || '').trim().toLowerCase()}|${normalizePhoneVN(l.phone)}`
         )
       );
-      const courses = await db.all('SELECT id, name FROM courses');
+      const courses = await tx.all('SELECT id, name FROM courses');
       for (const r of leadSheet.rows) {
-        const name = String(pickCol(r, ['HỌ TÊN KHÁCH', 'HỌ VÀ TÊN', 'TÊN PHỤ HUYNH'])).trim();
+        const name = String(pickCol(r, ['HỌ TÊN KHÁCH', 'HỌ VÀ TÊN', 'TÊN PHỤ HUYNH'])).replace(/\s+/g, ' ').trim();
         const phone = normalizePhoneVN(pickCol(r, ['ĐIỆN THOẠI', 'SĐT']));
         if (!name || !phone) continue;
         const dedupKey = `${name.toLowerCase()}|${phone}`;
@@ -1676,7 +1798,7 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
         const baseNote = String(pickCol(r, ['GHI CHÚ']) || '').trim();
         const scheduleNote = [trialDate ? `Hẹn: ${trialDate}` : '', trialTime ? `(${trialTime})` : ''].filter(Boolean).join(' ');
         const finalNote = [scheduleNote, baseNote].filter(Boolean).join(' — ');
-        await db.run(
+        await tx.run(
           `INSERT INTO leads (name, phone, email, division_id, department, course_id, course_name, age_note, note, consent, source, status)
            VALUES (?, ?, ?, 'am_nhac', 'Âm nhạc', ?, ?, ?, ?, 1, ?, ?)`,
           name,
@@ -1693,36 +1815,44 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
         summary.importedLeads += 1;
       }
     }
-  }
 
-  // 6. Import DS HỌC VIÊN
-  if (shouldRun('students')) {
-    const hvSheet = readSheetObjects(
-      wb,
-      ['DS HỌC VIÊN', 'DS HỌC VIÊN Full', firstVisibleSheet],
-      targetModule === 'students' ? { requiredHeaderHints: ['HỌ VÀ TÊN HV', 'TÊN PHỤ HUYNH', 'GIÁO TRÌNH'] } : {}
-    );
-    if (targetModule === 'students' && !hvSheet) {
-      throw new Error("File Excel không đúng mẫu Học viên (không tìm thấy sheet 'DS HỌC VIÊN' hoặc cột 'HỌ VÀ TÊN HV'). Vui lòng tải đúng File mẫu Học viên.");
-    }
+    // 6. Import DS HỌC VIÊN
     if (hvSheet) {
       summary.sheetName = hvSheet.name;
-      const branches = await db.all('SELECT id, name FROM branches');
-      const teachers = await db.all('SELECT id, short_name, full_name FROM teachers');
-      const courses = await db.all('SELECT * FROM courses');
-      const holidays = (await db.all('SELECT holiday_date FROM holidays')).map((h) => h.holiday_date);
+      const branches = await tx.all('SELECT id, name FROM branches');
+      const teachers = await tx.all('SELECT id, short_name, full_name FROM teachers');
+      const courses = await tx.all('SELECT * FROM courses');
+      const holidays = (await tx.all('SELECT holiday_date FROM holidays')).map((h) => h.holiday_date);
+      const existingStudents = await tx.all('SELECT id, full_name FROM students');
+      const studentByName = new Map(
+        existingStudents.map((s) => [String(s.full_name || '').replace(/\s+/g, ' ').trim().toLowerCase(), s])
+      );
+      const existingEnrs = await tx.all('SELECT student_id, course_name, status FROM enrollments');
+      const activeEnrKeys = new Set();
+      const enrCountByStudent = new Map();
+      for (const e of existingEnrs) {
+        const sid = Number(e.student_id);
+        enrCountByStudent.set(sid, (enrCountByStudent.get(sid) || 0) + 1);
+        if (e.status === 'Đang học') {
+          activeEnrKeys.add(`${sid}|${String(e.course_name || '').trim().toLowerCase()}`);
+        }
+      }
+      const nextStudentCode = await createCodeGenerator(tx, 'students', 'code', 'HV');
+      const nextInvoiceCode = await createCodeGenerator(tx, 'invoices', 'invoice_no', `HP-${currentYear()}-`);
+      const unmatchedTeachers = new Set();
 
       for (const r of hvSheet.rows) {
-        const fullName = String(pickCol(r, ['HỌ VÀ TÊN HV', 'HỌ VÀ TÊN', 'FULL_NAME'])).trim();
+        const fullName = String(pickCol(r, ['HỌ VÀ TÊN HV', 'HỌ VÀ TÊN', 'FULL_NAME'])).replace(/\s+/g, ' ').trim();
         if (!fullName || fullName.startsWith('DANH SÁCH')) {
           summary.skipped += 1;
           continue;
         }
 
         const dob = normalizeDateFlexible(pickCol(r, ['NGÀY SINH']));
-        const birthYear = Number(pickCol(r, ['NĂM SINH'])) || (dob ? Number(dob.slice(0, 4)) : null);
-        const shortName = String(pickCol(r, ['TÊN']) || fullName.split(/\s+/).pop()).trim();
-        const parentName = String(pickCol(r, ['TÊN PHỤ HUYNH', 'PHỤ HUYNH'])).trim();
+        const rawBirthYear = Number(pickCol(r, ['NĂM SINH']));
+        const birthYear = (Number.isFinite(rawBirthYear) && rawBirthYear >= 1900 && rawBirthYear <= 2100 ? Math.round(rawBirthYear) : null) || (dob ? Number(dob.slice(0, 4)) : null);
+        const shortName = String(pickCol(r, ['TÊN']) || fullName.split(/\s+/).pop()).replace(/\s+/g, ' ').trim();
+        const parentName = String(pickCol(r, ['TÊN PHỤ HUYNH', 'PHỤ HUYNH'])).replace(/\s+/g, ' ').trim();
         const parentPhone = normalizePhoneVN(pickCol(r, ['ĐIỆN THOẠI', 'SĐT']));
         const gender = String(pickCol(r, ['GIỚI TÍNH']) || 'Nữ').trim();
         const religion = String(pickCol(r, ['TÔN GIÁO']) || '').trim();
@@ -1731,34 +1861,36 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
         const branchText = String(pickCol(r, ['CƠ SỞ']) || '').trim().toLowerCase();
         const branch = branches.find((b) => branchText && b.name.toLowerCase().includes(branchText)) || branches[0];
 
-        let student = await db.get('SELECT * FROM students WHERE full_name = ?', fullName);
+        const studentKey = fullName.toLowerCase();
+        let student = studentByName.get(studentKey);
         if (!student) {
-          const code = await nextCode(db, 'students', 'code', 'HV');
+          const code = nextStudentCode();
           const token = generatePortalToken('ph');
-          const info = await db.run(
+          const info = await tx.run(
             `INSERT INTO students (code, short_name, full_name, dob, birth_year, gender, religion, parent_name, parent_phone, branch_id, portal_token, notes, competitions_certificates)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             code, shortName, fullName, dob, birthYear, gender, religion, parentName, parentPhone, branch ? branch.id : 1, token, notes, competitionsCertificates
           );
-          student = await db.get('SELECT * FROM students WHERE id = ?', info.lastInsertRowid);
+          student = { id: Number(info.lastInsertRowid), full_name: fullName };
+          studentByName.set(studentKey, student);
           summary.importedStudents += 1;
         } else {
           summary.skipped += 1;
         }
 
-        const subject = String(pickCol(r, ['BỘ MÔN']) || '').trim();
-        const courseInput = String(pickCol(r, ['KHÓA HỌC']) || '').trim();
-        const rawCurriculumInput = String(pickCol(r, ['GIÁO TRÌNH']) || '').trim();
+        const subject = String(pickCol(r, ['BỘ MÔN']) || '').replace(/\s+/g, ' ').trim();
+        const courseInput = String(pickCol(r, ['KHÓA HỌC']) || '').replace(/\s+/g, ' ').trim();
+        const rawCurriculumInput = String(pickCol(r, ['GIÁO TRÌNH']) || '').replace(/\s+/g, ' ').trim();
         if (subject || courseInput || rawCurriculumInput) {
           const mappedCourseName = LEGACY_TO_OFFICIAL_COURSE_MAP[courseInput] || courseInput;
           let matchedCourse = courses.find(
             (c) => c.name.toLowerCase() === mappedCourseName.toLowerCase() || c.name.toLowerCase() === courseInput.toLowerCase()
           );
           const rawFmt = String(pickCol(r, ['HÌNH THỨC']) || matchedCourse?.class_format || '').trim();
-          const rawSess = Number(pickCol(r, ['SỐ BUỔI'])) || matchedCourse?.sessions_count || 0;
+          const rawSess = Math.round(Number(pickCol(r, ['SỐ BUỔI'])) || matchedCourse?.sessions_count || 0);
           const rawLvl = String(pickCol(r, ['TRÌNH ĐỘ']) || matchedCourse?.level || '').trim();
           const autoPiano =
-            rawCurriculumInput && (!courseInput || courseInput === 'Theo sheet')
+            rawCurriculumInput && (!courseInput || courseInput === 'Theo sheet' || !rawLvl)
               ? resolvePianoCourse({
                   curriculumName: rawCurriculumInput,
                   classFormat: rawFmt,
@@ -1778,14 +1910,25 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
             (englishSubjects.some((k) => `${subject} ${courseInput}`.toLowerCase().includes(k)) ? 'Tiếng Anh' : 'Âm nhạc');
           const finalSubject = subject || autoPiano?.subject || matchedCourse?.subject || 'Piano';
           const classFormat = autoPiano?.classFormat || rawFmt || "Cá nhân 30'";
-          const level = autoPiano?.level || rawLvl || '';
+          const level = rawLvl || autoPiano?.level || '';
           const curriculumName = autoPiano?.curriculumName || rawCurriculumInput;
-          const teacherText = String(pickCol(r, ['GIÁO VIÊN']) || '').trim().toLowerCase();
-          const matchedTeacher = teachers.find((t) => teacherText && (t.short_name.toLowerCase() === teacherText || t.full_name.toLowerCase() === teacherText));
+          const teacherRaw = String(pickCol(r, ['GIÁO VIÊN']) || '').replace(/\s+/g, ' ').trim();
+          const matchedTeacher = matchTeacherByName(teachers, teacherRaw);
+          if (teacherRaw && !matchedTeacher) {
+            unmatchedTeachers.add(teacherRaw);
+          }
           const totalSessions = Math.max(1, rawSess || autoPiano?.sessionsCount || 12);
-          const perSession = Number(pickCol(r, ['MỨC HP/BUỔI'])) || autoPiano?.feePerSession || (matchedCourse ? Math.round(matchedCourse.price / Math.max(1, matchedCourse.sessions_count)) : 250000);
-          const rawTuition = Number(pickCol(r, ['MỨC HP'])) || autoPiano?.tuitionFee || (matchedCourse?.price || perSession * totalSessions);
-          const discount = Math.max(0, Number(pickCol(r, ['GIẢM HP'])) || 0);
+          const perSession = Math.round(
+            parseMoneyNumber(pickCol(r, ['MỨC HP/BUỔI'])) ||
+            autoPiano?.feePerSession ||
+            (matchedCourse ? Math.round(matchedCourse.price / Math.max(1, matchedCourse.sessions_count)) : 250000)
+          );
+          const rawTuition = Math.round(
+            parseMoneyNumber(pickCol(r, ['MỨC HP'])) ||
+            autoPiano?.tuitionFee ||
+            (matchedCourse?.price || perSession * totalSessions)
+          );
+          const discount = Math.max(0, parseMoneyNumber(pickCol(r, ['GIẢM HP'])));
           const finalFee = Math.max(0, rawTuition - discount);
           const studyDays = normalizeStudyDaysCompact(pickCol(r, ['NGÀY HỌC']));
           const studyTime = normalizeStudyTime(pickCol(r, ['GIỜ HỌC']), matchedCourse?.duration_minutes || (classFormat.includes('30') ? 30 : classFormat.includes('45') ? 45 : 60));
@@ -1795,13 +1938,8 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
               ? mappedCourseName
               : autoPiano?.courseName || matchedCourse?.name || `${finalSubject} ${classFormat} ${totalSessions}b`;
 
-          const dupEnr = await db.get(
-            "SELECT id FROM enrollments WHERE student_id = ? AND course_name = ? AND status = 'Đang học'",
-            student.id,
-            courseName
-          );
-
-          if (!dupEnr) {
+          const enrKey = `${student.id}|${courseName.toLowerCase()}`;
+          if (!activeEnrKeys.has(enrKey)) {
             const { expectedEndDate } = calculateCourseSchedule({
               startDate,
               studyDays,
@@ -1809,8 +1947,8 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
               holidays,
               excusedCount: 0,
             });
-            const pkgNo = await nextStudentPackageNo(db, student.id);
-            const enrInfo = await db.run(
+            const pkgNo = (enrCountByStudent.get(student.id) || 0) + 1;
+            const enrInfo = await tx.run(
               `INSERT INTO enrollments (
                 student_id, course_id, teacher_id, branch_id, department, subject, class_format, level,
                 curriculum_name, course_name, is_custom_sessions, total_sessions, remaining_sessions,
@@ -1839,15 +1977,17 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
               expectedEndDate,
               pkgNo
             );
+            enrCountByStudent.set(student.id, pkgNo);
+            activeEnrKeys.add(enrKey);
             if (curriculumName && curriculumName !== 'Theo sheet') {
-              await db.run(
+              await tx.run(
                 'INSERT INTO curriculum_history (student_id, enrollment_id, curriculum_name, level, changed_date, note) VALUES (?, ?, ?, ?, ?, ?)',
                 student.id, enrInfo.lastInsertRowid, curriculumName, level, startDate, 'Import từ Excel'
               );
             }
             if (finalFee > 0) {
-              const invNo = await nextCode(db, 'invoices', 'invoice_no', `HP-${currentYear()}-`);
-              await db.run(
+              const invNo = nextInvoiceCode();
+              await tx.run(
                 `INSERT INTO invoices (invoice_no, student_id, enrollment_id, title, items_json, total_amount, paid_amount, due_date, status, note)
                  VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'Chưa thu', 'Tạo từ import Excel')`,
                 invNo, student.id, enrInfo.lastInsertRowid, `Học phí ${courseName}`, JSON.stringify([{ name: courseName, qty: 1, price: finalFee }]), finalFee, startDate
@@ -1857,8 +1997,12 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
           }
         }
       }
+
+      if (unmatchedTeachers.size > 0) {
+        summary.warnings.push(`Chưa có giáo viên trên hệ thống: ${Array.from(unmatchedTeachers).join(', ')} (đã nhập HV, bạn có thể gán GV sau).`);
+      }
     }
-  }
+  });
 
   return summary;
 }

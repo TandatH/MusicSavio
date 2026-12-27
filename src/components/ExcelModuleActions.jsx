@@ -54,6 +54,9 @@ export function ExcelModuleActions({
       const summaryText = parts.length ? parts.join(', ') : 'không có dữ liệu mới';
       const skipText = res.skipped ? ` (bỏ qua ${res.skipped} dòng trùng/mẫu)` : '';
       toast(`Import thành công: ${summaryText}${skipText}`, 'success');
+      if (Array.isArray(res.warnings) && res.warnings.length > 0) {
+        toast(res.warnings.join(' '), 'warning');
+      }
       if (onImported) await onImported(res);
     } catch (err) {
       toast(err.message || 'Lỗi import file Excel', 'error');
