@@ -13,7 +13,9 @@ import { initDatabase, recalculateEnrollment } from '../lib/db.mjs';
 import { convertPlaceholdersToPg } from '../lib/db-adapter.mjs';
 import { execFileSync } from 'node:child_process';
 import {
+  buildExcelWorkbookBuffer,
   buildFilteredStudentsExcelBuffer,
+  buildPayrollWorkbookBuffer,
   buildTemplateWorkbookBuffer,
   closeDb,
   computeTeacherPayroll,
@@ -1507,6 +1509,61 @@ test('Fast native OOXML reader & single-transaction student Excel import handles
     assert.equal(imported[4].full_name, 'Nguyễn Minh An');
     assert.equal(imported[4].teacher_name, null);
     assert.equal(imported[5].course_name, 'SC3 & CB1_N_24b');
+  } finally {
+    closeDb();
+    db.close();
+    if (prevEnv === undefined) delete process.env.CENTER_DB_PATH;
+    else process.env.CENTER_DB_PATH = prevEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Upgraded styled Excel exports (full report, filtered 40-col student list, payroll) include executive styling, totals, and complete student info', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-exports-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const prevEnv = process.env.CENTER_DB_PATH;
+  process.env.CENTER_DB_PATH = dbPath;
+  closeDb();
+
+  const db = initDatabase(dbPath);
+  try {
+    // 1. Full 5-sheet report export
+    const fullBuf = await buildExcelWorkbookBuffer();
+    assert.ok(fullBuf.length > 2000);
+    const fullWb = XLSX.read(fullBuf, { type: 'buffer' });
+    assert.deepEqual(fullWb.SheetNames, ['TỔNG QUAN', 'DS HỌC VIÊN', 'HỌC PHÍ CÔNG NỢ', 'KHO GIÁO TRÌNH', 'ĐIỂM DANH']);
+
+    const hvMatrix = XLSX.utils.sheet_to_json(fullWb.Sheets['DS HỌC VIÊN'], { header: 1, defval: '' });
+    assert.equal(hvMatrix[3].length, 40);
+    for (const col of ['MÃ HV', 'HỌ VÀ TÊN HV', 'NGÀY SINH', 'TÊN PHỤ HUYNH', 'ĐIỆN THOẠI', 'GIÁO TRÌNH', 'GÓI HỌC', 'PHÒNG HỌC', 'NGHỈ PHÉP', 'VẮNG KP', 'HỌC BÙ', 'HP / BUỔI', 'MỨC HP', 'GIẢM HP', 'THÀNH TIỀN', 'ĐÃ THU', 'CÔNG NỢ', 'CÁC CUỘC THI & CHỨNG CHỈ', 'GHI CHÚ']) {
+      assert.ok(hvMatrix[3].includes(col), `Missing column ${col} in full report DS HỌC VIÊN`);
+    }
+    const lastHvRow = hvMatrix[hvMatrix.length - 1];
+    assert.match(String(lastHvRow[3]), /TỔNG CỘNG/);
+
+    // 2. Filtered student export (40 columns + TỔNG HỢP sheet)
+    const students = await getEnrichedStudentsForUser(db, { role: 'admin', permissions: {} }, {});
+    const filteredBuf = buildFilteredStudentsExcelBuffer(students);
+    const filteredWb = XLSX.read(filteredBuf, { type: 'buffer' });
+    assert.deepEqual(filteredWb.SheetNames, ['DS HOC VIEN', 'TỔNG HỢP']);
+    const filteredRows = XLSX.utils.sheet_to_json(filteredWb.Sheets['DS HOC VIEN']);
+    assert.equal(filteredRows.length, students.length);
+    assert.ok('GÓI HỌC' in filteredRows[0]);
+    assert.ok('PHÒNG HỌC' in filteredRows[0]);
+    assert.ok('NGHỈ PHÉP' in filteredRows[0]);
+    assert.ok('HP / BUỔI' in filteredRows[0]);
+    assert.ok('ĐÃ THU' in filteredRows[0]);
+    assert.ok('TRẠNG THÁI KHÓA' in filteredRows[0]);
+
+    // 3. Payroll export (summary + per-teacher detail sheets)
+    const monthYm = new Date().toISOString().slice(0, 7);
+    const payrollBuf = await buildPayrollWorkbookBuffer(monthYm);
+    const payrollWb = XLSX.read(payrollBuf, { type: 'buffer' });
+    assert.equal(payrollWb.SheetNames[0], 'TỔNG HỢP LƯƠNG GV');
+    assert.ok(payrollWb.SheetNames.length >= 2);
+    const sumMatrix = XLSX.utils.sheet_to_json(payrollWb.Sheets['TỔNG HỢP LƯƠNG GV'], { header: 1, defval: '' });
+    assert.ok(sumMatrix[3].includes('THỰC NHẬN'));
+    assert.match(String(sumMatrix[sumMatrix.length - 1][1]), /TỔNG QUỸ LƯƠNG/);
   } finally {
     closeDb();
     db.close();

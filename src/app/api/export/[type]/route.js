@@ -1,4 +1,4 @@
-import { getDb, requireApiUser, todayISO } from '../../../../lib/center-service.mjs';
+import { formatAttendanceStatusVN, getDb, getEnrichedStudentsForUser, requireApiUser, todayISO } from '../../../../lib/center-service.mjs';
 
 function csvCell(val) {
   const s = val == null ? '' : String(val);
@@ -21,26 +21,33 @@ export async function GET(req, { params }) {
   let filename = `${type}.csv`;
 
   if (type === 'students') {
-    const rows = await db.all(`SELECT s.code, s.full_name, s.short_name, s.dob, s.gender, s.parent_name, s.parent_phone,
-                b.name as branch_name, e.department, e.subject, e.course_name, e.level, e.curriculum_name,
-                t.short_name as teacher_name, e.study_days, e.study_time, e.start_date, e.expected_end_date,
-                e.used_sessions, e.remaining_sessions, e.final_fee, e.status as enroll_status
-         FROM students s
-         LEFT JOIN branches b ON b.id = s.branch_id
-         LEFT JOIN enrollments e ON e.student_id = s.id
-         LEFT JOIN teachers t ON t.id = e.teacher_id
-         ORDER BY s.code ASC`);
+    const students = await getEnrichedStudentsForUser(db, auth.user, { sort_by: 'code', sort_dir: 'asc' });
     csv = buildCsv(
       [
-        'Mã HV', 'Họ và tên', 'Tên gọi', 'Ngày sinh', 'Giới tính', 'Phụ huynh', 'SĐT', 'Cơ sở',
-        'Phân môn', 'Bộ môn', 'Khóa học', 'Trình độ', 'Giáo trình', 'Giáo viên', 'Ngày học', 'Giờ học',
-        'Ngày bắt đầu', 'Dự kiến kết thúc', 'Đã học', 'Còn lại', 'Học phí', 'Trạng thái',
+        'Mã HV', 'Tên gọi', 'Họ và tên', 'Ngày sinh', 'Năm sinh', 'Giới tính', 'Tôn giáo',
+        'Phụ huynh', 'SĐT', 'Cơ sở', 'Phân môn', 'Bộ môn', 'Hình thức', 'Trình độ',
+        'Giáo trình', 'Khóa học', 'Gói học', 'Giáo viên', 'Ngày học', 'Giờ học', 'Phòng học',
+        'Ngày bắt đầu', 'Dự kiến kết thúc', 'Tổng buổi', 'Đã học', 'Nghỉ phép', 'Vắng KP',
+        'Học bù', 'Còn lại', 'HP/Buổi', 'Mức HP', 'Giảm HP', 'Thành tiền', 'Đã thu', 'Công nợ',
+        'Trạng thái HV', 'Trạng thái khóa', 'Các cuộc thi & Chứng chỉ', 'Ghi chú',
       ],
-      rows.map((r) => [
-        r.code, r.full_name, r.short_name, r.dob, r.gender, r.parent_name, r.parent_phone, r.branch_name,
-        r.department, r.subject, r.course_name, r.level, r.curriculum_name, r.teacher_name, r.study_days, r.study_time,
-        r.start_date, r.expected_end_date, r.used_sessions, r.remaining_sessions, r.final_fee, r.enroll_status,
-      ])
+      students.map((s) => {
+        const e = (s.enrollments || []).find((en) => en.status === 'Đang học') || (s.enrollments || [])[0] || null;
+        return [
+          s.code || '', s.short_name || '', s.full_name || '', s.dob || '', s.birth_year || '',
+          s.gender || '', s.religion || 'Không', s.parent_name || '', s.parent_phone || '',
+          s.branch_name || '', e?.department || s.department || 'Âm nhạc', e?.subject || '',
+          e?.class_format || '', e?.level || '', e?.curriculum_name || '', e?.course_name || '',
+          e ? (Number(e.package_no || 1) === 1 ? 'Gói đầu' : `Gói ${e.package_no}`) : '',
+          e?.teacher_name || '', e?.study_days || '', e?.study_time || '', e?.room || '',
+          e?.start_date || '', e?.expected_end_date || '', e?.total_sessions ?? '',
+          e?.used_sessions ?? '', e?.excused_sessions ?? '', e?.absent_sessions ?? '',
+          e?.makeup_sessions ?? '', e?.remaining_sessions ?? '', e?.fee_per_session ?? '',
+          e?.tuition_fee ?? '', e?.discount_amount ?? '', e?.final_fee ?? '',
+          s.total_paid ?? '', s.debt_balance ?? '', s.status || '', e?.status || '',
+          s.competitions_certificates || '', s.notes || '',
+        ];
+      })
     );
     filename = `danh-sach-hoc-vien-${todayISO()}.csv`;
   } else if (type === 'invoices') {
@@ -64,15 +71,15 @@ export async function GET(req, { params }) {
     filename = `ton-kho-giao-trinh-${todayISO()}.csv`;
   } else if (type === 'attendance') {
     const rows = await db.all(`SELECT a.session_date, a.study_time, s.code, s.full_name, e.department, e.subject, e.course_name,
-                t.short_name as teacher_name, a.status, a.note
+                t.short_name as teacher_name, a.status, a.makeup_date, a.note
          FROM attendance a
          JOIN students s ON s.id = a.student_id
          JOIN enrollments e ON e.id = a.enrollment_id
          LEFT JOIN teachers t ON t.id = a.teacher_id
          ORDER BY a.session_date DESC`);
     csv = buildCsv(
-      ['Ngày học', 'Giờ học', 'Mã HV', 'Học viên', 'Phân môn', 'Bộ môn', 'Khóa học', 'Giáo viên', 'Trạng thái', 'Ghi chú'],
-      rows.map((r) => [r.session_date, r.study_time, r.code, r.full_name, r.department, r.subject, r.course_name, r.teacher_name, r.status, r.note])
+      ['Ngày học', 'Giờ học', 'Mã HV', 'Học viên', 'Phân môn', 'Bộ môn', 'Khóa học', 'Giáo viên', 'Trạng thái', 'Ngày học bù', 'Ghi chú'],
+      rows.map((r) => [r.session_date, r.study_time, r.code, r.full_name, r.department, r.subject, r.course_name, r.teacher_name, formatAttendanceStatusVN(r.status), r.makeup_date || '', r.note])
     );
     filename = `diem-danh-${todayISO()}.csv`;
   } else {

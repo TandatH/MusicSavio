@@ -40,6 +40,12 @@ import {
   buildModuleTemplateWorkbook,
   normalizeTemplateModule,
 } from '../../lib/excel-templates.mjs';
+import {
+  buildStyledFilteredStudentsWorkbook,
+  buildStyledFullReportWorkbook,
+  buildStyledPayrollWorkbook,
+  formatAttendanceStatusVN,
+} from '../../lib/excel-exports.mjs';
 import { openFastXlsxWorkbook } from '../../lib/xlsx-fast-read.mjs';
 import { applyStudentFiltersAndSort, getPrimaryEnrollment } from './student-view.mjs';
 
@@ -58,6 +64,7 @@ export {
   calculateDistanceMeters,
   createSessionToken,
   evaluateCheckinGps,
+  formatAttendanceStatusVN,
   generatePortalToken,
   generateQrSvg,
   hashPassword,
@@ -1003,39 +1010,12 @@ export async function buildTemplateWorkbookBuffer(moduleKey = 'all') {
 export async function buildPayrollWorkbookBuffer(monthYm, teacherId = null) {
   const db = await getDb();
   const payroll = await computeTeacherPayroll(db, monthYm);
-  const filtered = teacherId ? payroll.filter((t) => Number(t.id) === Number(teacherId)) : payroll;
-  const wb = XLSX.utils.book_new();
-  const summaryRows = filtered.map((t, idx) => ({
-    STT: idx + 1,
-    'GIÁO VIÊN': t.full_name,
-    'TÊN GỌI': t.short_name,
-    'HÌNH THỨC LƯƠNG': t.pay_type === 'base_salary' ? 'Lương tháng' : 'Theo ca',
-    'SỐ CA DẠY': t.sessions_month,
-    'CA 1-1': t.shifts_1on1,
-    'CA 2HV': t.shifts_2hv,
-    'CA NHÓM': t.shifts_group,
-    'LƯƠNG CƠ BẢN': t.base_pay,
-    'THƯỞNG (+)': t.bonus_total,
-    'TRỪ (-)': t.deduction_total,
-    'THỰC NHẬN': t.estimated_pay,
-  }));
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), 'TỔNG HỢP LƯƠNG GV');
-
-  for (const t of filtered) {
-    const rows = (t.shifts_breakdown || []).map((sh, i) => ({
-      STT: i + 1,
-      NGÀY: sh.session_date,
-      'CA / GIỜ': sh.study_time,
-      'BỘ MÔN': sh.subject,
-      'HÌNH THỨC': sh.class_format,
-      'HỌC VIÊN': (sh.students || []).map((s) => s.student_name).join(', '),
-      'ĐƠN GIÁ CA': sh.rate,
-      'THÀNH TIỀN': sh.amount,
-    }));
-    const sheetName = String(t.short_name || `GV_${t.id}`).replace(/[\\/*?:[\]]/g, '').slice(0, 31) || `GV_${t.id}`;
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows.length ? rows : [{ 'GHI CHÚ': 'Không có ca dạy trong tháng' }]), sheetName);
-  }
-  return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+  return buildStyledPayrollWorkbook({
+    payroll,
+    monthYm,
+    teacherId,
+    today: todayISO(),
+  });
 }
 
 export async function buildStyledExcelBuffer(mode = 'export', extraArgs = []) {
@@ -1050,51 +1030,42 @@ export async function buildStyledExcelBuffer(mode = 'export', extraArgs = []) {
 
 export async function buildExcelWorkbookBuffer() {
   const db = await getDb();
-  const wb = XLSX.utils.book_new();
+  const [students, invoices, curriculums, attendance, expenses] = await Promise.all([
+    getEnrichedStudentsForUser(
+      db,
+      { role: 'admin', department_scope: 'all', permissions: { canViewStudentContact: true } },
+      { sort_by: 'code', sort_dir: 'asc' }
+    ),
+    db.all(
+      `SELECT i.invoice_no, s.code as student_code, s.full_name as student_name,
+              s.parent_name, s.parent_phone, i.title, i.total_amount, i.paid_amount,
+              i.due_date, i.status, i.note
+       FROM invoices i
+       JOIN students s ON s.id = i.student_id
+       ORDER BY i.id DESC`
+    ),
+    db.all('SELECT * FROM curriculums ORDER BY department, name'),
+    db.all(
+      `SELECT a.session_date, a.study_time, s.code as student_code, s.full_name as student_name,
+              e.department, e.subject, e.course_name, t.short_name as teacher_name,
+              a.status, a.makeup_date, a.note
+       FROM attendance a
+       JOIN students s ON s.id = a.student_id
+       JOIN enrollments e ON e.id = a.enrollment_id
+       LEFT JOIN teachers t ON t.id = a.teacher_id
+       ORDER BY a.session_date DESC, a.id DESC`
+    ),
+    db.all('SELECT id, amount FROM expenses'),
+  ]);
 
-  const studentRows = await db.all(
-    `SELECT s.code as "Mã HV", s.full_name as "Họ và tên", s.short_name as "Tên gọi", s.dob as "Ngày sinh",
-            s.gender as "Giới tính", s.parent_name as "Phụ huynh", s.parent_phone as "SĐT", b.name as "Cơ sở",
-            e.department as "Phân môn", e.subject as "Bộ môn", e.course_name as "Khóa học", e.level as "Trình độ",
-            e.curriculum_name as "Giáo trình", t.short_name as "Giáo viên", e.study_days as "Ngày học", e.study_time as "Giờ học",
-            e.start_date as "Bắt đầu", e.expected_end_date as "Dự kiến KT", e.used_sessions as "Đã học",
-            e.remaining_sessions as "Còn lại", e.final_fee as "Học phí", e.status as "Trạng thái",
-            s.competitions_certificates as "Các cuộc thi & Chứng chỉ"
-     FROM students s
-     LEFT JOIN branches b ON b.id = s.branch_id
-     LEFT JOIN enrollments e ON e.student_id = s.id
-     LEFT JOIN teachers t ON t.id = e.teacher_id
-     ORDER BY s.code ASC`
-  );
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(studentRows), 'DS Hoc Vien');
-
-  const invoiceRows = await db.all(
-    `SELECT i.invoice_no as "Số HĐ", s.code as "Mã HV", s.full_name as "Học viên", s.parent_phone as "SĐT",
-            i.title as "Nội dung", i.total_amount as "Tổng tiền", i.paid_amount as "Đã thu",
-            (i.total_amount - i.paid_amount) as "Còn nợ", i.due_date as "Hạn thu", i.status as "Trạng thái"
-     FROM invoices i JOIN students s ON s.id = i.student_id ORDER BY i.id DESC`
-  );
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(invoiceRows), 'Hoc Phi Cong No');
-
-  const currRows = await db.all(
-    `SELECT name as "Tên giáo trình", department as "Phân môn", import_date as "Ngày nhập",
-            sell_price as "Giá bán", qty_in as "SL nhập", qty_sold as "SL bán", stock as "Tồn kho", branch_name as "Cơ sở"
-     FROM curriculums ORDER BY department, name`
-  );
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(currRows), 'Giao Trinh');
-
-  const attRows = await db.all(
-    `SELECT a.session_date as "Ngày học", a.study_time as "Giờ học", s.code as "Mã HV", s.full_name as "Học viên",
-            e.subject as "Bộ môn", t.short_name as "Giáo viên", a.status as "Trạng thái", a.note as "Ghi chú"
-     FROM attendance a
-     JOIN students s ON s.id = a.student_id
-     JOIN enrollments e ON e.id = a.enrollment_id
-     LEFT JOIN teachers t ON t.id = a.teacher_id
-     ORDER BY a.session_date DESC`
-  );
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(attRows), 'Diem Danh');
-
-  return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+  return buildStyledFullReportWorkbook({
+    students,
+    invoices,
+    curriculums,
+    attendance,
+    expenses,
+    today: todayISO(),
+  });
 }
 
 export async function getEnrichedStudentsForUser(dbHandle, user, filters = {}) {
@@ -1213,56 +1184,7 @@ export async function getEnrichedStudentsForUser(dbHandle, user, filters = {}) {
 }
 
 export function buildFilteredStudentsExcelBuffer(students) {
-  const wb = XLSX.utils.book_new();
-  const rows = (students || []).map((s, idx) => {
-    const e = getPrimaryEnrollment(s);
-    const activeEnrs = (s.enrollments || []).filter((en) => en.status === 'Đang học');
-    const multiCourses = activeEnrs.length > 1;
-    return {
-      STT: idx + 1,
-      'MÃ HV': s.code || '',
-      'TÊN': s.short_name || '',
-      'HỌ VÀ TÊN HV': s.full_name || '',
-      'NGÀY SINH': s.dob || '',
-      'NĂM SINH': s.birth_year || '',
-      'GIỚI TÍNH': s.gender || '',
-      'TÔN GIÁO': s.religion || 'Không',
-      'TÊN PHỤ HUYNH': s.parent_name || '',
-      'ĐIỆN THOẠI': s.parent_phone || '',
-      'CƠ SỞ': s.branch_name || '',
-      'BỘ MÔN': multiCourses ? Array.from(new Set(activeEnrs.map((x) => x.subject).filter(Boolean))).join(', ') : (e?.subject || ''),
-      'HÌNH THỨC': e?.class_format || '',
-      'TRÌNH ĐỘ': e?.level || '',
-      'GIÁO TRÌNH': e?.curriculum_name || '',
-      'KHÓA HỌC': multiCourses ? activeEnrs.map((x) => x.course_name).join(' + ') : (e?.course_name || ''),
-      'GIÁO VIÊN': multiCourses ? Array.from(new Set(activeEnrs.map((x) => x.teacher_name).filter(Boolean))).join(', ') : (e?.teacher_name || ''),
-      'NGÀY HỌC': multiCourses ? activeEnrs.map((x) => x.study_days).filter(Boolean).join(' / ') : (e?.study_days || ''),
-      'GIỜ HỌC': multiCourses ? activeEnrs.map((x) => x.study_time).filter(Boolean).join(' / ') : (e?.study_time || ''),
-      'NGÀY BẮT ĐẦU': e?.start_date || '',
-      'DỰ KIẾN KT': e?.expected_end_date || '',
-      'SỐ BUỔI': multiCourses ? activeEnrs.reduce((sum, x) => sum + Number(x.total_sessions || 0), 0) : (e ? Number(e.total_sessions || 0) : ''),
-      'ĐÃ HỌC': multiCourses ? activeEnrs.reduce((sum, x) => sum + Number(x.used_sessions || 0), 0) : (e ? Number(e.used_sessions || 0) : ''),
-      'SỐ BUỔI CÒN LẠI': multiCourses ? activeEnrs.reduce((sum, x) => sum + Number(x.remaining_sessions || 0), 0) : (e ? Number(e.remaining_sessions || 0) : ''),
-      'MỨC HP': multiCourses ? activeEnrs.reduce((sum, x) => sum + Number(x.tuition_fee || 0), 0) : (e ? Number(e.tuition_fee || 0) : ''),
-      'GIẢM HP': multiCourses ? activeEnrs.reduce((sum, x) => sum + Number(x.discount_amount || 0), 0) : (e ? Number(e.discount_amount || 0) : ''),
-      'THÀNH TIỀN': multiCourses ? activeEnrs.reduce((sum, x) => sum + Number(x.final_fee || 0), 0) : (e ? Number(e.final_fee || 0) : ''),
-      'CÔNG NỢ': s.debt_balance != null ? Number(s.debt_balance || 0) : '',
-      'TRẠNG THÁI': s.status || '',
-      'CÁC CUỘC THI & CHỨNG CHỈ': s.competitions_certificates || '',
-      'GHI CHÚ': s.notes || '',
-    };
-  });
-
-  const ws = XLSX.utils.json_to_sheet(rows);
-  ws['!cols'] = [
-    { wch: 5 },  { wch: 10 }, { wch: 12 }, { wch: 24 }, { wch: 12 }, { wch: 10 },
-    { wch: 10 }, { wch: 12 }, { wch: 20 }, { wch: 14 }, { wch: 14 }, { wch: 12 },
-    { wch: 11 }, { wch: 12 }, { wch: 24 }, { wch: 26 }, { wch: 15 }, { wch: 10 },
-    { wch: 13 }, { wch: 13 }, { wch: 13 }, { wch: 9 },  { wch: 9 },  { wch: 16 },
-    { wch: 13 }, { wch: 12 }, { wch: 13 }, { wch: 13 }, { wch: 13 }, { wch: 28 }, { wch: 24 },
-  ];
-  XLSX.utils.book_append_sheet(wb, ws, 'DS HOC VIEN');
-  return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+  return buildStyledFilteredStudentsWorkbook(students, { today: todayISO() });
 }
 
 function excelSerialToIso(serial) {
