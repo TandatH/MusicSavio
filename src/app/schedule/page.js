@@ -308,30 +308,49 @@ function HolidaysModal({ open, onClose, onChanged }) {
   const [list, setList] = useState([]);
   const [date, setDate] = useState(todayISO());
   const [name, setName] = useState('');
+  const [saving, setSaving] = useState(false);
 
   const load = useCallback(async () => {
-    const res = await apiJson('/api/holidays');
-    setList(res.holidays);
-  }, []);
+    try {
+      const res = await apiJson('/api/holidays');
+      setList(res.holidays || []);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }, [toast]);
 
   useEffect(() => { if (open) load(); }, [open, load]);
 
   const add = async (e) => {
     e.preventDefault();
+    if (saving) return;
+    setSaving(true);
     try {
       await apiJson('/api/holidays', { method: 'POST', body: { holiday_date: date, name } });
       toast('Đã thêm ngày lễ & tự dời lịch khóa học', 'success');
       setName('');
-      load();
+      await load();
       onChanged();
-    } catch (err) { toast(err.message, 'error'); }
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const del = async (id) => {
-    await apiJson(`/api/holidays/${id}`, { method: 'DELETE' });
-    toast('Đã xóa ngày lễ', 'success');
-    load();
-    onChanged();
+    if (saving) return;
+    setSaving(true);
+    try {
+      await apiJson(`/api/holidays/${id}`, { method: 'DELETE' });
+      toast('Đã xóa ngày lễ', 'success');
+      await load();
+      onChanged();
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -349,15 +368,15 @@ function HolidaysModal({ open, onClose, onChanged }) {
         </div>
       </div>
       <form onSubmit={add} className="form-grid" style={{ marginBottom: 14 }}>
-        <div className="field"><label>Ngày nghỉ</label><input className="input" type="date" required value={date} onChange={(e) => setDate(e.target.value)} /></div>
-        <div className="field"><label>Tên dịp lễ *</label><input className="input" required value={name} onChange={(e) => setName(e.target.value)} placeholder="Tết Nguyên Đán, Lễ 30/4..." /></div>
-        <div className="field field-full"><button type="submit" className="btn btn-primary">Thêm ngày nghỉ (Tự dời lịch kết thúc)</button></div>
+        <div className="field"><label>Ngày nghỉ</label><input className="input" type="date" required value={date} onChange={(e) => setDate(e.target.value)} disabled={saving} /></div>
+        <div className="field"><label>Tên dịp lễ *</label><input className="input" required value={name} onChange={(e) => setName(e.target.value)} placeholder="Tết Nguyên Đán, Lễ 30/4..." disabled={saving} /></div>
+        <div className="field field-full"><button type="submit" className="btn btn-primary" disabled={saving}>{saving ? 'Đang cập nhật lịch...' : 'Thêm ngày nghỉ (Tự dời lịch kết thúc)'}</button></div>
       </form>
       <div className="list-stack">
         {list.map((h) => (
           <div key={h.id} className="list-item">
             <div><strong>{formatDateVN(h.holiday_date)}</strong> — {h.name}</div>
-            <button type="button" className="btn btn-sm btn-danger" onClick={() => del(h.id)}>Xóa</button>
+            <button type="button" className="btn btn-sm btn-danger" disabled={saving} onClick={() => del(h.id)}>Xóa</button>
           </div>
         ))}
       </div>

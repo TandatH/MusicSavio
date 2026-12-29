@@ -10,7 +10,8 @@ import { buildVietQrPayload } from '../lib/vietqr.mjs';
 import { createSessionToken, hashPassword, resolveEffectivePermissions, ROLE_PERMISSIONS, verifyPassword, verifySessionToken } from '../lib/auth.mjs';
 import { calculateDistanceMeters, evaluateCheckinGps } from '../lib/geo.mjs';
 import { initDatabase, recalculateEnrollment } from '../lib/db.mjs';
-import { convertPlaceholdersToPg } from '../lib/db-adapter.mjs';
+import { convertPlaceholdersToPg, wrapSqliteDb } from '../lib/db-adapter.mjs';
+import { recalculateAllActiveEnrollments as recalculateAllActiveEnrollmentsAsync } from '../lib/db-recalc.mjs';
 import { execFileSync } from 'node:child_process';
 import {
   buildExcelWorkbookBuffer,
@@ -1569,6 +1570,113 @@ test('Upgraded styled Excel exports (full report, filtered 40-col student list, 
     db.close();
     if (prevEnv === undefined) delete process.env.CENTER_DB_PATH;
     else process.env.CENTER_DB_PATH = prevEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Bulk recalculateAllActiveEnrollments shifts 160+ enrollments in one transaction and uses Postgres UNNEST bulk updates', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-recalc-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const rawDb = initDatabase(dbPath);
+  try {
+    const asyncDb = wrapSqliteDb(rawDb);
+    const student = await asyncDb.get('SELECT id FROM students LIMIT 1');
+    const branch = await asyncDb.get('SELECT id FROM branches LIMIT 1');
+
+    // Clear seeded holidays so expected_end_date assertion is deterministic
+    await asyncDb.run('DELETE FROM holidays');
+
+    // Insert 160 active Friday enrollments starting 2026-12-04 (30 sessions -> ends 2027-06-25 without holiday)
+    await asyncDb.transaction(async (tx) => {
+      for (let i = 0; i < 160; i += 1) {
+        await tx.run(
+          `INSERT INTO enrollments (
+            student_id, branch_id, department, subject, class_format, course_name,
+            total_sessions, remaining_sessions, study_days, study_time, start_date, expected_end_date, status
+          ) VALUES (?, ?, 'Âm nhạc', 'Piano', 'Cá nhân', 'Piano Test', 30, 30, '6', '17:00-18:00', '2026-12-04', '2027-06-25', 'Đang học')`,
+          student.id,
+          branch.id
+        );
+      }
+    });
+
+    // Add holiday on Friday 2026-12-25 inside a nested transaction (same pattern as POST /api/holidays)
+    const recalcResult = await asyncDb.transaction(async (tx) => {
+      await tx.run(
+        "INSERT INTO holidays (holiday_date, name, branch_id) VALUES ('2026-12-25', 'Lễ Giáng Sinh', NULL) ON CONFLICT (holiday_date) DO UPDATE SET name = excluded.name"
+      );
+      return recalculateAllActiveEnrollmentsAsync(tx);
+    });
+
+    assert.ok(recalcResult.total >= 160);
+    assert.ok(recalcResult.updated >= 160);
+
+    const shiftedCount = (
+      await asyncDb.get(
+        "SELECT COUNT(*) as c FROM enrollments WHERE course_name = 'Piano Test' AND expected_end_date = '2027-07-02'"
+      )
+    ).c;
+    assert.equal(shiftedCount, 160);
+
+    // Verify Postgres dialect path runs strictly inside 1 transaction with <= 5 total queries (bulk UNNEST, no N+1)
+    const pgQueries = [];
+    let txCalls = 0;
+    const fakePgEnrollments = Array.from({ length: 150 }, (_, idx) => ({
+      id: idx + 1,
+      branch_id: 1,
+      start_date: '2026-12-04',
+      study_days: '6',
+      total_sessions: 30,
+      used_sessions: 0,
+      excused_sessions: 0,
+      absent_sessions: 0,
+      makeup_sessions: 0,
+      remaining_sessions: 30,
+      expected_end_date: '2027-06-25',
+      status: 'Đang học',
+    }));
+    const fakePgTx = {
+      dialect: 'postgres',
+      isAsyncDbAdapter: true,
+      async all(sql) {
+        pgQueries.push(sql);
+        if (sql.includes('FROM enrollments')) return fakePgEnrollments;
+        if (sql.includes('FROM holidays')) return [{ holiday_date: '2026-12-25', branch_id: null }];
+        if (sql.includes('FROM attendance')) return [];
+        return [];
+      },
+      async run(sql, ...params) {
+        pgQueries.push({ sql, params });
+        return { lastInsertRowid: 0, changes: 150 };
+      },
+      async transaction(fn) {
+        return fn(this);
+      },
+    };
+    const fakePgDb = {
+      dialect: 'postgres',
+      isAsyncDbAdapter: true,
+      async transaction(fn) {
+        txCalls += 1;
+        return fn(fakePgTx);
+      },
+    };
+
+    const pgRes = await recalculateAllActiveEnrollmentsAsync(fakePgDb);
+    assert.equal(txCalls, 1);
+    assert.equal(pgRes.total, 150);
+    assert.equal(pgRes.updated, 150);
+    assert.equal(pgQueries.length, 4); // 3 SELECTs + 1 bulk UNNEST UPDATE
+    const bulkUpdate = pgQueries[3];
+    assert.match(bulkUpdate.sql, /FROM UNNEST\(/i);
+    assert.equal(bulkUpdate.params[0].length, 150);
+    assert.equal(bulkUpdate.params[6][0], '2027-07-02');
+    assert.equal(bulkUpdate.params[6][149], '2027-07-02');
+    const convertedSql = convertPlaceholdersToPg(bulkUpdate.sql);
+    assert.match(convertedSql, /\$1::bigint\[\]/);
+    assert.match(convertedSql, /\$8::text\[\]/);
+  } finally {
+    rawDb.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

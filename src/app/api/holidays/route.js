@@ -13,17 +13,30 @@ export async function GET(req) {
 export async function POST(req) {
   const auth = await requireApiUser(req, 'canManageCourses');
   if (auth.error) return auth.error;
-  const db = await getDb();
-  const body = await req.json();
-  if (!body.holiday_date || !body.name) {
-    return Response.json({ error: 'Vui lòng chọn ngày lễ và nhập tên' }, { status: 400 });
+  try {
+    const db = await getDb();
+    const body = await req.json();
+    const holidayDate = String(body.holiday_date || '').trim().slice(0, 10);
+    const name = String(body.name || '').trim();
+    if (!holidayDate || !/^\d{4}-\d{2}-\d{2}$/.test(holidayDate) || !name) {
+      return Response.json({ error: 'Vui lòng chọn ngày lễ hợp lệ và nhập tên' }, { status: 400 });
+    }
+    const branchId = body.branch_id ? Number(body.branch_id) : null;
+    const recalc = await db.transaction(async (tx) => {
+      await tx.run(
+        'INSERT INTO holidays (holiday_date, name, branch_id) VALUES (?, ?, ?) ON CONFLICT (holiday_date) DO UPDATE SET name = excluded.name, branch_id = excluded.branch_id',
+        holidayDate,
+        name,
+        branchId
+      );
+      return recalculateAllActiveEnrollments(tx);
+    });
+    return Response.json({ ok: true, recalc }, { status: 201 });
+  } catch (err) {
+    console.error('[POST /api/holidays] failed:', err);
+    return Response.json(
+      { error: err?.message || 'Không thể lưu ngày lễ. Vui lòng thử lại.' },
+      { status: 500 }
+    );
   }
-  await db.run(
-    'INSERT INTO holidays (holiday_date, name, branch_id) VALUES (?, ?, ?) ON CONFLICT (holiday_date) DO UPDATE SET name = excluded.name, branch_id = excluded.branch_id',
-    String(body.holiday_date).slice(0, 10),
-    body.name.trim(),
-    body.branch_id ? Number(body.branch_id) : null
-  );
-  await recalculateAllActiveEnrollments(db);
-  return Response.json({ ok: true }, { status: 201 });
 }
