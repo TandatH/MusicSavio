@@ -30,8 +30,13 @@ export async function PUT(req, { params }) {
 
   const incomingCurriculum = body.curriculum_name !== undefined ? String(body.curriculum_name || '').trim() : existing.curriculum_name;
   const incomingFormat = body.class_format !== undefined ? String(body.class_format || '').trim() : existing.class_format;
-  const incomingSessions = body.total_sessions !== undefined ? Math.max(1, Number(body.total_sessions) || existing.total_sessions) : existing.total_sessions;
+  const incomingSessions = body.total_sessions !== undefined ? Math.max(1, Math.round(Number(body.total_sessions) || existing.total_sessions)) : Number(existing.total_sessions || 1);
   const incomingLevel = body.level !== undefined ? String(body.level || '').trim() : existing.level;
+
+  const isCustomSessions =
+    body.is_custom_sessions !== undefined
+      ? (body.is_custom_sessions ? 1 : 0)
+      : Number(existing.is_custom_sessions || 0);
 
   const courseVarsChanged =
     incomingCurriculum !== (existing.curriculum_name || '') ||
@@ -39,7 +44,7 @@ export async function PUT(req, { params }) {
     Number(incomingSessions) !== Number(existing.total_sessions);
 
   let resolvedPiano = null;
-  if (courseVarsChanged && incomingCurriculum && body.auto_upgrade_course !== false) {
+  if (!isCustomSessions && courseVarsChanged && incomingCurriculum && body.auto_upgrade_course !== false) {
     resolvedPiano = await ensureResolvedPianoCourse(db, {
       curriculumName: incomingCurriculum,
       classFormat: incomingFormat,
@@ -60,19 +65,21 @@ export async function PUT(req, { params }) {
     body.course_name !== undefined && String(body.course_name).trim()
       ? String(body.course_name).trim()
       : resolvedPiano?.courseName || existing.course_name;
-  const nextTotalSessions = resolvedPiano?.sessionsCount || incomingSessions;
+  const nextTotalSessions = isCustomSessions ? incomingSessions : (resolvedPiano?.sessionsCount || incomingSessions);
 
   const nextDiscount =
-    body.discount_amount !== undefined ? Math.max(0, Number(body.discount_amount) || 0) : Number(existing.discount_amount || 0);
+    body.discount_amount !== undefined
+      ? Math.max(0, Math.round(Number(body.discount_amount) || 0))
+      : Number(existing.discount_amount || 0);
   const nextTuitionFee =
     body.tuition_fee !== undefined && Number(body.tuition_fee) >= 0
-      ? Number(body.tuition_fee)
+      ? Math.round(Number(body.tuition_fee))
       : resolvedPiano
       ? resolvedPiano.tuitionFee
       : Number(existing.tuition_fee || 0);
   const nextFeePerSession =
     body.fee_per_session !== undefined && Number(body.fee_per_session) >= 0
-      ? Number(body.fee_per_session)
+      ? Math.round(Number(body.fee_per_session))
       : resolvedPiano
       ? resolvedPiano.feePerSession
       : Math.round(nextTuitionFee / Math.max(1, nextTotalSessions));
@@ -131,7 +138,7 @@ export async function PUT(req, { params }) {
     `UPDATE enrollments
      SET teacher_id = ?, branch_id = ?, study_days = ?, study_time = ?, room = ?,
          status = ?, subject = ?, class_format = ?, level = ?, curriculum_name = ?,
-         course_id = ?, course_name = ?, total_sessions = ?,
+         course_id = ?, course_name = ?, is_custom_sessions = ?, total_sessions = ?,
          fee_per_session = ?, tuition_fee = ?, discount_amount = ?, final_fee = ?,
          start_date = ?
      WHERE id = ?`,
@@ -147,6 +154,7 @@ export async function PUT(req, { params }) {
     nextCurriculum,
     nextCourseId,
     nextCourseName,
+    isCustomSessions,
     nextTotalSessions,
     nextFeePerSession,
     nextTuitionFee,
@@ -162,12 +170,15 @@ export async function PUT(req, { params }) {
   if (updated) {
     const pricingOrCourseChanged =
       nextCourseName !== existing.course_name ||
-      Number(nextFinalFee) !== Number(existing.final_fee);
+      Number(nextFinalFee) !== Number(existing.final_fee) ||
+      Number(nextTotalSessions) !== Number(existing.total_sessions);
 
     if (pricingOrCourseChanged && body.sync_invoice !== false) {
-      invoiceSync = await syncEnrollmentInvoice(db, updated, {
-        reason: `Cập nhật khóa ${existing.course_name} → ${updated.course_name}`,
-      });
+      const reasonText =
+        nextCourseName !== existing.course_name
+          ? `Cập nhật khóa ${existing.course_name} → ${updated.course_name}`
+          : `Cập nhật ${updated.course_name} (${updated.total_sessions}b • ${Number(nextFinalFee).toLocaleString('vi-VN')}đ)`;
+      invoiceSync = await syncEnrollmentInvoice(db, updated, { reason: reasonText });
     } else {
       await db.run(
         'UPDATE invoices SET course_start_date = ?, course_end_date = ? WHERE enrollment_id = ?',
@@ -186,7 +197,7 @@ export async function PUT(req, { params }) {
       nextCurriculum,
       nextLevel,
       todayISO(),
-      body.change_reason || `Tự động nâng khóa: ${existing.course_name} → ${nextCourseName}`
+      body.change_reason || `Cập nhật giáo trình: ${existing.curriculum_name || '—'} → ${nextCurriculum}`
     );
   }
 
@@ -195,6 +206,9 @@ export async function PUT(req, { params }) {
   if (nextLevel !== (existing.level || '')) changes.push(`Trình độ: ${existing.level || '—'} → ${nextLevel}`);
   if (nextClassFormat !== existing.class_format) changes.push(`Hình thức: ${existing.class_format} → ${nextClassFormat}`);
   if (nextCourseName !== existing.course_name) changes.push(`Khóa học: ${existing.course_name} → ${nextCourseName}`);
+  if (Number(nextTotalSessions) !== Number(existing.total_sessions)) {
+    changes.push(`Số buổi: ${existing.total_sessions}b → ${nextTotalSessions}b`);
+  }
   if (Number(nextFinalFee) !== Number(existing.final_fee)) {
     changes.push(`Học phí: ${Number(existing.final_fee || 0).toLocaleString('vi-VN')}đ → ${Number(nextFinalFee).toLocaleString('vi-VN')}đ`);
   }

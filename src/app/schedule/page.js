@@ -7,7 +7,7 @@ import { ExcelModuleActions } from '../../components/ExcelModuleActions';
 import { AttendanceBadge, DeptBadge, ModalDialog } from '../../components/UiPrimitives';
 import { EditEnrollmentModal } from '../../components/CenterModals';
 import { PrintPageButton } from '../../components/PrintButton';
-import { formatDateVN, todayISO } from '../../lib/format';
+import { formatDateVN, formatHolidayRangeVN, groupHolidayRanges, todayISO } from '../../lib/format';
 
 function addDaysISO(iso, days) {
   const [y, m, d] = iso.split('-').map(Number);
@@ -97,6 +97,7 @@ function ScheduleContent() {
     if (!grouped.has(ev.session_date)) grouped.set(ev.session_date, []);
     grouped.get(ev.session_date).push(ev);
   }
+  const holidayRanges = groupHolidayRanges(holidays);
 
   return (
     <div className="card">
@@ -132,9 +133,12 @@ function ScheduleContent() {
         )}
       </div>
 
-      {holidays.length > 0 && (
+      {holidayRanges.length > 0 && (
         <div style={{ marginBottom: 12, padding: '10px 12px', borderRadius: 8, background: 'var(--warning-bg)', color: 'var(--warning-fg)', fontSize: 13 }}>
-          <strong>Ngày lễ trong kỳ:</strong> {holidays.map((h) => `${formatDateVN(h.holiday_date)} (${h.name})`).join(' • ')}
+          <strong>Ngày lễ trong kỳ:</strong>{' '}
+          {holidayRanges
+            .map((h) => `${formatHolidayRangeVN(h.start_date, h.end_date)}${h.days > 1 ? ` (${h.days} ngày)` : ''} — ${h.name}`)
+            .join(' • ')}
         </div>
       )}
 
@@ -178,7 +182,7 @@ function ScheduleContent() {
       {loading ? (
         <div className="boot-loader" style={{ minHeight: 160 }}><div className="spinner" /></div>
       ) : mode === 'month' ? (
-        <MonthCalendar anchor={anchor} today={today} events={events} />
+        <MonthCalendar anchor={anchor} today={today} events={events} holidays={holidays} />
       ) : !events.length ? (
         <div className="empty-state">Không có buổi học nào trong khoảng thời gian đã chọn.</div>
       ) : (
@@ -273,7 +277,7 @@ function ScheduleContent() {
   );
 }
 
-function MonthCalendar({ anchor, today, events }) {
+function MonthCalendar({ anchor, today, events, holidays = [] }) {
   const [y, m] = anchor.slice(0, 7).split('-').map(Number);
   const daysInMonth = new Date(y, m, 0).getDate();
   const byDate = new Map();
@@ -281,16 +285,26 @@ function MonthCalendar({ anchor, today, events }) {
     if (!byDate.has(ev.session_date)) byDate.set(ev.session_date, []);
     byDate.get(ev.session_date).push(ev);
   }
+  const holidayByDate = new Map();
+  for (const h of holidays) {
+    if (h?.holiday_date) holidayByDate.set(String(h.holiday_date).slice(0, 10), h);
+  }
   const cells = [];
   for (let day = 1; day <= daysInMonth; day++) {
     const iso = `${anchor.slice(0, 7)}-${String(day).padStart(2, '0')}`;
     const list = byDate.get(iso) || [];
+    const hol = holidayByDate.get(iso);
     cells.push(
       <div key={iso} className={`month-cell ${iso === today ? 'today' : ''}`}>
         <div style={{ fontWeight: 700, display: 'flex', justifyContent: 'space-between' }}>
           <span>{day}/{m}</span>
           {list.length > 0 && <span style={{ color: 'var(--primary)' }}>{list.length} ca</span>}
         </div>
+        {hol && (
+          <span className="month-pill badge-warning" title={hol.name}>
+            Nghỉ: {hol.name}
+          </span>
+        )}
         {list.slice(0, 4).map((ev) => (
           <span key={ev.enrollment_id} className={`month-pill ${ev.department === 'Tiếng Anh' ? 'badge-english' : 'badge-music'}`}>
             {ev.study_time.split('-')[0]} {ev.student_short_name}
@@ -306,7 +320,8 @@ function MonthCalendar({ anchor, today, events }) {
 function HolidaysModal({ open, onClose, onChanged }) {
   const { toast } = useApp();
   const [list, setList] = useState([]);
-  const [date, setDate] = useState(todayISO());
+  const [startDate, setStartDate] = useState(todayISO());
+  const [endDate, setEndDate] = useState(todayISO());
   const [name, setName] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -321,13 +336,43 @@ function HolidaysModal({ open, onClose, onChanged }) {
 
   useEffect(() => { if (open) load(); }, [open, load]);
 
+  const handleStartDateChange = (val) => {
+    setStartDate(val);
+    if (!endDate || (val && endDate < val)) {
+      setEndDate(val);
+    }
+  };
+
+  const effectiveEnd = endDate || startDate;
+  const rangeDays = (() => {
+    if (!startDate || !effectiveEnd || effectiveEnd < startDate) return 0;
+    const [sy, sm, sd] = startDate.split('-').map(Number);
+    const [ey, em, ed] = effectiveEnd.split('-').map(Number);
+    const s = new Date(sy, sm - 1, sd, 12, 0, 0);
+    const e = new Date(ey, em - 1, ed, 12, 0, 0);
+    return Math.round((e.getTime() - s.getTime()) / (1000 * 60 * 60 * 24)) + 1;
+  })();
+
   const add = async (e) => {
     e.preventDefault();
     if (saving) return;
+    if (effectiveEnd < startDate) {
+      toast('Ngày kết thúc nghỉ phải lớn hơn hoặc bằng ngày bắt đầu nghỉ', 'error');
+      return;
+    }
     setSaving(true);
     try {
-      await apiJson('/api/holidays', { method: 'POST', body: { holiday_date: date, name } });
-      toast('Đã thêm ngày lễ & tự dời lịch khóa học', 'success');
+      const res = await apiJson('/api/holidays', {
+        method: 'POST',
+        body: { start_date: startDate, end_date: effectiveEnd, name },
+      });
+      const count = Number(res?.count || rangeDays || 1);
+      toast(
+        count > 1
+          ? `Đã thêm đợt nghỉ ${count} ngày & tự dời lịch khóa học`
+          : 'Đã thêm ngày lễ & tự dời lịch khóa học',
+        'success'
+      );
       setName('');
       await load();
       onChanged();
@@ -338,12 +383,16 @@ function HolidaysModal({ open, onClose, onChanged }) {
     }
   };
 
-  const del = async (id) => {
-    if (saving) return;
+  const delRange = async (range) => {
+    if (saving || !range?.ids?.length) return;
     setSaving(true);
     try {
-      await apiJson(`/api/holidays/${id}`, { method: 'DELETE' });
-      toast('Đã xóa ngày lễ', 'success');
+      if (range.ids.length === 1) {
+        await apiJson(`/api/holidays/${range.ids[0]}`, { method: 'DELETE' });
+      } else {
+        await apiJson('/api/holidays', { method: 'DELETE', body: { ids: range.ids } });
+      }
+      toast(range.days > 1 ? `Đã xóa đợt nghỉ ${range.days} ngày` : 'Đã xóa ngày lễ', 'success');
       await load();
       onChanged();
     } catch (err) {
@@ -353,8 +402,10 @@ function HolidaysModal({ open, onClose, onChanged }) {
     }
   };
 
+  const groupedList = groupHolidayRanges(list);
+
   return (
-    <ModalDialog open={open} title="Quản lý Ngày lễ / Nghỉ toàn trung tâm" onClose={onClose} maxWidth={560}>
+    <ModalDialog open={open} title="Quản lý Ngày lễ / Nghỉ toàn trung tâm" onClose={onClose} maxWidth={580}>
       <div className="row-actions" style={{ marginBottom: 12, padding: '8px 10px', borderRadius: 8, background: 'var(--bg-subtle)', justifyContent: 'space-between', alignItems: 'center' }}>
         <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Nhập nhanh nhiều ngày lễ từ Excel (chọn lịch):</span>
         <div className="row-actions">
@@ -368,15 +419,63 @@ function HolidaysModal({ open, onClose, onChanged }) {
         </div>
       </div>
       <form onSubmit={add} className="form-grid" style={{ marginBottom: 14 }}>
-        <div className="field"><label>Ngày nghỉ</label><input className="input" type="date" required value={date} onChange={(e) => setDate(e.target.value)} disabled={saving} /></div>
-        <div className="field"><label>Tên dịp lễ *</label><input className="input" required value={name} onChange={(e) => setName(e.target.value)} placeholder="Tết Nguyên Đán, Lễ 30/4..." disabled={saving} /></div>
-        <div className="field field-full"><button type="submit" className="btn btn-primary" disabled={saving}>{saving ? 'Đang cập nhật lịch...' : 'Thêm ngày nghỉ (Tự dời lịch kết thúc)'}</button></div>
+        <div className="field">
+          <label>Ngày bắt đầu nghỉ *</label>
+          <input
+            className="input"
+            type="date"
+            required
+            value={startDate}
+            onChange={(e) => handleStartDateChange(e.target.value)}
+            disabled={saving}
+          />
+        </div>
+        <div className="field">
+          <label>Ngày kết thúc nghỉ</label>
+          <input
+            className="input"
+            type="date"
+            min={startDate}
+            value={endDate}
+            onChange={(e) => setEndDate(e.target.value)}
+            disabled={saving}
+          />
+        </div>
+        <div className="field field-full">
+          <label>Tên dịp lễ / đợt nghỉ *</label>
+          <input
+            className="input"
+            required
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="Tết Nguyên Đán, Lễ 30/4 - 1/5..."
+            disabled={saving}
+          />
+        </div>
+        {rangeDays > 0 && (
+          <div className="field field-full" style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: -4 }}>
+            Khoảng nghỉ: <strong>{formatHolidayRangeVN(startDate, effectiveEnd)}</strong> ({rangeDays} ngày)
+          </div>
+        )}
+        <div className="field field-full">
+          <button type="submit" className="btn btn-primary" disabled={saving}>
+            {saving
+              ? 'Đang cập nhật lịch...'
+              : rangeDays > 1
+              ? `Thêm đợt nghỉ ${rangeDays} ngày (Tự dời lịch kết thúc)`
+              : 'Thêm ngày nghỉ (Tự dời lịch kết thúc)'}
+          </button>
+        </div>
       </form>
       <div className="list-stack">
-        {list.map((h) => (
-          <div key={h.id} className="list-item">
-            <div><strong>{formatDateVN(h.holiday_date)}</strong> — {h.name}</div>
-            <button type="button" className="btn btn-sm btn-danger" disabled={saving} onClick={() => del(h.id)}>Xóa</button>
+        {groupedList.map((h) => (
+          <div key={h.key} className="list-item">
+            <div>
+              <strong>{formatHolidayRangeVN(h.start_date, h.end_date)}</strong>
+              {h.days > 1 && <span className="badge badge-warning" style={{ marginLeft: 6 }}>{h.days} ngày</span>}
+              {' — '}{h.name}
+            </div>
+            <button type="button" className="btn btn-sm btn-danger" disabled={saving} onClick={() => delRange(h)}>Xóa</button>
           </div>
         ))}
       </div>

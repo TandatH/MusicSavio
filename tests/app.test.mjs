@@ -4,7 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as XLSX from 'xlsx';
-import { calculateCourseSchedule, findScheduleConflicts, nextStudyDateAfter, parseStudyDays } from '../lib/schedule.mjs';
+import {
+  calculateCourseSchedule,
+  expandHolidayDateRange,
+  findScheduleConflicts,
+  groupHolidayRanges,
+  nextStudyDateAfter,
+  parseStudyDays,
+} from '../lib/schedule.mjs';
 import { generateQrSvg } from '../lib/qr.mjs';
 import { buildVietQrPayload } from '../lib/vietqr.mjs';
 import { createSessionToken, hashPassword, resolveEffectivePermissions, ROLE_PERMISSIONS, verifyPassword, verifySessionToken } from '../lib/auth.mjs';
@@ -36,7 +43,7 @@ import {
 } from '../src/lib/center-service.mjs';
 import { OFFICIAL_PIANO_COURSES, resolvePianoCourse } from '../lib/piano-curriculum.mjs';
 import { buildActiveGroupClasses, previewMidGroupJoinPlan } from '../lib/group-classes.mjs';
-import { buildFirstPackageRenewalMessage } from '../src/lib/format.mjs';
+import { buildFirstPackageRenewalMessage, formatHolidayRangeVN, groupHolidayRanges as groupHolidayRangesClient } from '../src/lib/format.mjs';
 import { applyStudentFiltersAndSort, extractStudentFilterOptions } from '../src/lib/student-view.mjs';
 import {
   filterActiveIntakes,
@@ -1037,7 +1044,7 @@ test('Per-module separated Excel templates have 1 visible sheet, hidden lookup, 
       { key: 'courses', visibleSheet: 'KHÓA HỌC', dateSqrefs: [], timeSqref: null },
       { key: 'teachers', visibleSheet: 'GIÁO VIÊN', dateSqrefs: [], timeSqref: null },
       { key: 'curriculums', visibleSheet: 'GIÁO TRÌNH', dateSqrefs: ['D5:D150'], timeSqref: null },
-      { key: 'holidays', visibleSheet: 'NGÀY LỄ NGHỈ', dateSqrefs: ['B5:B100'], timeSqref: null },
+      { key: 'holidays', visibleSheet: 'NGÀY LỄ NGHỈ', dateSqrefs: ['B5:B100', 'C5:C100'], timeSqref: null },
       { key: 'leads', visibleSheet: 'KHÁCH HỌC THỬ', dateSqrefs: ['G5:G150'], timeSqref: 'H5:H150' },
     ];
 
@@ -1196,17 +1203,22 @@ print(json.dumps({'visible': visible, 'hidden': hidden, 'dvs': dvs, 'sample_date
       assert.equal(row.stock, 12);
     }
 
-    // 5. Round-trip import: Holidays (with Excel serial date)
+    // 5. Round-trip import: Holidays (with Excel serial date range: start -> end)
     {
       const wb = XLSX.read(buffers.holidays, { type: 'buffer' });
       const ws = wb.Sheets['NGÀY LỄ NGHỈ'];
       ws['B6'] = { t: 'n', v: 46507 }; // 2027-04-30
-      ws['C6'] = { t: 's', v: 'Lễ Giải phóng 30/4' };
-      ws['D6'] = { t: 's', v: 'Tất cả' };
+      ws['C6'] = { t: 'n', v: 46509 }; // 2027-05-02
+      ws['D6'] = { t: 's', v: 'Lễ 30/4 - 1/5' };
+      ws['E6'] = { t: 's', v: 'Tất cả' };
       const res = await importStudentsFromExcelBuffer(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }), { module: 'holidays' });
-      assert.equal(res.importedHolidays, 1);
-      const row = db.prepare("SELECT * FROM holidays WHERE holiday_date = '2027-04-30'").get();
-      assert.equal(row.name, 'Lễ Giải phóng 30/4');
+      assert.equal(res.importedHolidays, 3);
+      const rows = db.prepare("SELECT holiday_date, name FROM holidays WHERE holiday_date BETWEEN '2027-04-30' AND '2027-05-02' ORDER BY holiday_date ASC").all();
+      assert.deepEqual(
+        rows.map((r) => r.holiday_date),
+        ['2027-04-30', '2027-05-01', '2027-05-02']
+      );
+      assert.equal(rows[0].name, 'Lễ 30/4 - 1/5');
     }
 
     // 6. Round-trip import: Leads (with Excel serial date & time slot)
@@ -1677,6 +1689,306 @@ test('Bulk recalculateAllActiveEnrollments shifts 160+ enrollments in one transa
     assert.match(convertedSql, /\$8::text\[\]/);
   } finally {
     rawDb.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Custom sessions & tuition mode in PUT /api/enrollments/[id] preserves custom 13-session package and syncs invoice without snapping to 24b', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happyday-custom-enr-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const prevEnv = process.env.CENTER_DB_PATH;
+  process.env.CENTER_DB_PATH = dbPath;
+  closeDb();
+
+  const rawDb = initDatabase(dbPath);
+  try {
+    const asyncDb = wrapSqliteDb(rawDb);
+    const adminUser = await asyncDb.get("SELECT id, username, role, full_name FROM users WHERE role = 'admin' LIMIT 1");
+    const token = createSessionToken(adminUser);
+    const student = await asyncDb.get('SELECT id FROM students LIMIT 1');
+    const teachers = await asyncDb.all('SELECT id FROM teachers ORDER BY id ASC LIMIT 2');
+    const course = await asyncDb.get("SELECT id FROM courses WHERE name = 'SC1 & SC2_N_24b' LIMIT 1");
+
+    const enrInfo = await asyncDb.run(
+      `INSERT INTO enrollments (
+        student_id, course_id, teacher_id, branch_id, department, subject, class_format, level,
+        curriculum_name, course_name, is_custom_sessions, total_sessions, remaining_sessions,
+        fee_per_session, tuition_fee, discount_amount, final_fee, study_days, study_time, room,
+        start_date, expected_end_date, status
+      ) VALUES (?, ?, ?, 1, 'Âm nhạc', 'Piano', 'Nhóm', 'SC2', 'Adv 1', 'SC1 & SC2_N_24b', 0, 13, 13, 146000, 1898000, 0, 1898000, '2,4', '19:10-20:10', '', '2026-12-07', '2027-01-18', 'Đang học')`,
+      student.id,
+      course ? course.id : null,
+      teachers[0]?.id || null
+    );
+    const enrId = Number(enrInfo.lastInsertRowid);
+    await asyncDb.run(
+      `INSERT INTO invoices (invoice_no, student_id, enrollment_id, title, items_json, total_amount, paid_amount, due_date, course_start_date, course_end_date, status)
+       VALUES ('HP-CUSTOM-1', ?, ?, 'Học phí SC1 & SC2_N_24b', '[{"name":"SC1 & SC2_N_24b","qty":1,"price":1898000}]', 1898000, 0, '2026-12-07', '2026-12-07', '2027-01-18', 'Chưa thu')`,
+      student.id,
+      enrId
+    );
+
+    const { PUT } = await import('../src/app/api/enrollments/[id]/route.js');
+
+    // 1. Editing teacher in custom mode preserves 13 sessions & 1,898,000đ (does NOT snap to 24b / 3,500,000đ)
+    const req1 = new Request(`http://localhost/api/enrollments/${enrId}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        teacher_id: teachers[1]?.id || teachers[0]?.id || null,
+        study_days: '2,4',
+        study_time: '19:10-20:10',
+        room: '',
+        course_name: 'SC1 & SC2_N_24b',
+        class_format: 'Nhóm',
+        level: 'SC2',
+        curriculum_name: 'Adv 1',
+        status: 'Đang học',
+        start_date: '2026-12-07',
+        is_custom_sessions: true,
+        total_sessions: 13,
+        fee_per_session: 146000,
+        tuition_fee: 1898000,
+        discount_amount: 0,
+        auto_upgrade_course: false,
+        sync_invoice: true,
+      }),
+    });
+    const res1 = await PUT(req1, { params: Promise.resolve({ id: String(enrId) }) });
+    assert.equal(res1.status, 200);
+    const data1 = await res1.json();
+    assert.equal(data1.enrollment.is_custom_sessions, 1);
+    assert.equal(data1.enrollment.total_sessions, 13);
+    assert.equal(data1.enrollment.final_fee, 1898000);
+    assert.equal(data1.enrollment.expected_end_date, '2027-01-18');
+
+    // 2. Freely updating to arbitrary 10 sessions & 1,550,000đ (with 50,000đ discount -> 1,500,000đ) syncs invoice accurately
+    const req2 = new Request(`http://localhost/api/enrollments/${enrId}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        is_custom_sessions: true,
+        total_sessions: 10,
+        fee_per_session: 155000,
+        tuition_fee: 1550000,
+        discount_amount: 50000,
+        auto_upgrade_course: false,
+        sync_invoice: true,
+      }),
+    });
+    const res2 = await PUT(req2, { params: Promise.resolve({ id: String(enrId) }) });
+    assert.equal(res2.status, 200);
+    const data2 = await res2.json();
+    assert.equal(data2.enrollment.total_sessions, 10);
+    assert.equal(data2.enrollment.remaining_sessions, 10);
+    assert.equal(data2.enrollment.tuition_fee, 1550000);
+    assert.equal(data2.enrollment.discount_amount, 50000);
+    assert.equal(data2.enrollment.final_fee, 1500000);
+    assert.equal(data2.invoiceSync.updated, true);
+    assert.equal(data2.invoiceSync.totalAmount, 1500000);
+
+    const inv = await asyncDb.get('SELECT total_amount, course_end_date FROM invoices WHERE enrollment_id = ?', enrId);
+    assert.equal(inv.total_amount, 1500000);
+    assert.equal(inv.course_end_date, data2.enrollment.expected_end_date);
+  } finally {
+    closeDb();
+    rawDb.close();
+    if (prevEnv === undefined) delete process.env.CENTER_DB_PATH;
+    else process.env.CENTER_DB_PATH = prevEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Holiday date ranges expand, group cleanly, shift enrollments via POST /api/holidays, and bulk delete via DELETE /api/holidays', async () => {
+  // 1. Pure helper tests
+  assert.deepEqual(expandHolidayDateRange('2027-02-05'), ['2027-02-05']);
+  assert.deepEqual(expandHolidayDateRange('2027-02-05', '2027-02-07'), ['2027-02-05', '2027-02-06', '2027-02-07']);
+  assert.throws(() => expandHolidayDateRange('2027-02-10', '2027-02-05'), /lớn hơn hoặc bằng/i);
+  assert.throws(() => expandHolidayDateRange('2027-01-01', '2029-01-01'), /tối đa/i);
+
+  const sampleRows = [
+    { id: 1, holiday_date: '2027-02-05', name: 'Tết Nguyên Đán', branch_id: null },
+    { id: 2, holiday_date: '2027-02-06', name: 'Tết Nguyên Đán', branch_id: null },
+    { id: 3, holiday_date: '2027-02-07', name: 'Tết Nguyên Đán', branch_id: null },
+    { id: 4, holiday_date: '2027-04-30', name: 'Lễ 30/4', branch_id: null },
+    { id: 5, holiday_date: '2027-05-01', name: 'Quốc tế Lao động', branch_id: null },
+  ];
+  const grouped = groupHolidayRanges(sampleRows);
+  assert.equal(grouped.length, 3);
+  assert.deepEqual(grouped[0].ids, [1, 2, 3]);
+  assert.equal(grouped[0].start_date, '2027-02-05');
+  assert.equal(grouped[0].end_date, '2027-02-07');
+  assert.equal(grouped[0].days, 3);
+  assert.equal(formatHolidayRangeVN(grouped[0].start_date, grouped[0].end_date), '05/02/2027 → 07/02/2027');
+  assert.equal(formatHolidayRangeVN(grouped[1].start_date, grouped[1].end_date), '30/04/2027');
+  assert.equal(groupHolidayRangesClient(sampleRows).length, 3);
+
+  // 2. End-to-end API tests
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happy-days-holiday-range-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const prevEnv = process.env.CENTER_DB_PATH;
+  process.env.CENTER_DB_PATH = dbPath;
+  closeDb();
+  const rawDb = initDatabase(dbPath);
+  try {
+    const asyncDb = wrapSqliteDb(rawDb);
+    await asyncDb.run('DELETE FROM holidays');
+
+    const admin = await asyncDb.get("SELECT id, username, role FROM users WHERE role = 'admin' LIMIT 1");
+    const token = createSessionToken(admin);
+    const student = await asyncDb.get('SELECT id FROM students LIMIT 1');
+    const branch = await asyncDb.get('SELECT id FROM branches LIMIT 1');
+
+    // Active enrollment: Mon/Wed starting 2027-02-01, 4 sessions -> Mon 01, Wed 03, Mon 08, Wed 10 (ends 2027-02-10)
+    const ins = await asyncDb.run(
+      `INSERT INTO enrollments (
+        student_id, branch_id, department, subject, class_format, course_name,
+        total_sessions, remaining_sessions, study_days, study_time, start_date, expected_end_date, status
+      ) VALUES (?, ?, 'Âm nhạc', 'Piano', 'Cá nhân', 'Piano Holiday Test', 4, 4, '2,4', '17:00-18:00', '2027-02-01', '2027-02-10', 'Đang học')`,
+      student.id,
+      branch.id
+    );
+    const enrId = Number(ins.lastInsertRowid);
+
+    const { GET, POST, DELETE } = await import('../src/app/api/holidays/route.js');
+
+    // Invalid reversed range -> 400
+    const badRes = await POST(
+      new Request('http://localhost/api/holidays', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ start_date: '2027-02-12', end_date: '2027-02-08', name: 'Tết lỗi' }),
+      })
+    );
+    assert.equal(badRes.status, 400);
+
+    // Valid 5-day holiday range: Mon 2027-02-08 -> Fri 2027-02-12 (skips Mon 08 & Wed 10 -> shifts end date to Wed 2027-02-17)
+    const postRes = await POST(
+      new Request('http://localhost/api/holidays', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ start_date: '2027-02-08', end_date: '2027-02-12', name: 'Nghỉ Tết Nguyên Đán' }),
+      })
+    );
+    assert.equal(postRes.status, 201);
+    const postData = await postRes.json();
+    assert.equal(postData.count, 5);
+    assert.equal(postData.start_date, '2027-02-08');
+    assert.equal(postData.end_date, '2027-02-12');
+
+    const shiftedEnr = await asyncDb.get('SELECT expected_end_date FROM enrollments WHERE id = ?', enrId);
+    assert.equal(shiftedEnr.expected_end_date, '2027-02-17');
+
+    // GET lists all 5 days which group into 1 range
+    const getRes = await GET(new Request('http://localhost/api/holidays', { headers: { authorization: `Bearer ${token}` } }));
+    const getData = await getRes.json();
+    assert.equal(getData.holidays.length, 5);
+    const ranges = groupHolidayRanges(getData.holidays);
+    assert.equal(ranges.length, 1);
+    assert.equal(ranges[0].days, 5);
+
+    // Bulk DELETE entire range -> enrollment shifts back to 2027-02-10
+    const delRes = await DELETE(
+      new Request('http://localhost/api/holidays', {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ ids: ranges[0].ids }),
+      })
+    );
+    assert.equal(delRes.status, 200);
+    const delData = await delRes.json();
+    assert.equal(delData.deleted, 5);
+
+    const restoredEnr = await asyncDb.get('SELECT expected_end_date FROM enrollments WHERE id = ?', enrId);
+    assert.equal(restoredEnr.expected_end_date, '2027-02-10');
+  } finally {
+    closeDb();
+    rawDb.close();
+    if (prevEnv === undefined) delete process.env.CENTER_DB_PATH;
+    else process.env.CENTER_DB_PATH = prevEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Flexible dynamic enrollment (POST /api/enrollments with is_custom_sessions) attaches to existing course with shorter sessions & auto-calculated fee', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'happy-days-flex-enr-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  const prevEnv = process.env.CENTER_DB_PATH;
+  process.env.CENTER_DB_PATH = dbPath;
+  closeDb();
+  const rawDb = initDatabase(dbPath);
+  try {
+    const asyncDb = wrapSqliteDb(rawDb);
+    await asyncDb.run('DELETE FROM holidays');
+
+    const admin = await asyncDb.get("SELECT id, username, role FROM users WHERE role = 'admin' LIMIT 1");
+    const token = createSessionToken(admin);
+    const branch = await asyncDb.get('SELECT id FROM branches LIMIT 1');
+    const teacher = await asyncDb.get('SELECT id FROM teachers LIMIT 1');
+    const existingCourse = await asyncDb.get("SELECT * FROM courses WHERE sessions_count >= 12 LIMIT 1");
+    assert.ok(existingCourse, 'Seeded catalog course should exist');
+
+    // Create a clean student with no conflicting enrollments
+    const stuIns = await asyncDb.run(
+      `INSERT INTO students (code, full_name, short_name, gender, branch_id, portal_token, status)
+       VALUES ('HV-FLEX-01', 'Bé Minh Anh', 'Minh Anh', 'Nữ', ?, 'tok-flex-01', 'Đang học')`,
+      branch.id
+    );
+    const studentId = Number(stuIns.lastInsertRowid);
+
+    const { POST } = await import('../src/app/api/enrollments/route.js');
+
+    // 1. Attach student to existing course with shorter 7 sessions, 1 day/week (Mon), 160,000đ/tiết, omitting tuition_fee -> auto-calculates 1,120,000đ
+    const res1 = await POST(
+      new Request('http://localhost/api/enrollments', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          student_id: studentId,
+          course_id: existingCourse.id,
+          course_name: existingCourse.name,
+          department: existingCourse.department || 'Âm nhạc',
+          subject: existingCourse.subject || 'Piano',
+          class_format: 'Nhóm',
+          curriculum_name: 'HP 1A',
+          teacher_id: teacher.id,
+          is_custom_sessions: true,
+          auto_resolve_course: false,
+          total_sessions: 7,
+          fee_per_session: 160000,
+          discount_amount: 20000,
+          study_days: '2',
+          study_time: '18:00-19:00',
+          start_date: '2027-03-01', // Monday
+          branch_id: branch.id,
+          room: 'Phòng Piano 2',
+          create_invoice: true,
+        }),
+      })
+    );
+    assert.equal(res1.status, 201);
+    const data1 = await res1.json();
+    assert.equal(data1.final_fee, 1100000); // 7 * 160,000 - 20,000
+    assert.equal(data1.expected_end_date, '2027-04-12'); // 7 Mondays starting 2027-03-01
+
+    const saved = await asyncDb.get('SELECT * FROM enrollments WHERE id = ?', data1.id);
+    assert.equal(saved.is_custom_sessions, 1);
+    assert.equal(saved.course_id, existingCourse.id);
+    assert.equal(saved.total_sessions, 7);
+    assert.equal(saved.remaining_sessions, 7);
+    assert.equal(saved.fee_per_session, 160000);
+    assert.equal(saved.tuition_fee, 1120000);
+    assert.equal(saved.discount_amount, 20000);
+    assert.equal(saved.final_fee, 1100000);
+
+    const inv = await asyncDb.get('SELECT total_amount, course_end_date FROM invoices WHERE enrollment_id = ?', data1.id);
+    assert.equal(inv.total_amount, 1100000);
+    assert.equal(inv.course_end_date, '2027-04-12');
+  } finally {
+    closeDb();
+    rawDb.close();
+    if (prevEnv === undefined) delete process.env.CENTER_DB_PATH;
+    else process.env.CENTER_DB_PATH = prevEnv;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

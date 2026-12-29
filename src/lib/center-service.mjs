@@ -17,6 +17,7 @@ import {
   addDays,
   calculateCourseSchedule,
   daysBetweenISO,
+  expandHolidayDateRange,
   findScheduleConflicts,
   parseISODate,
   parseStudyDays,
@@ -1423,7 +1424,9 @@ function readSheetObjects(wb, sheetNames, { requiredHeaderHints = null } = {}) {
             c.includes('TÊN HỌC CỤ') ||
             c.includes('TÊN KHOÁ HỌC') ||
             c.includes('TÊN KHÓA HỌC') ||
-            c.includes('NGÀY NGHỈ'))
+            c.includes('NGÀY NGHỈ') ||
+            c.includes('NGÀY BẮT ĐẦU NGHỈ') ||
+            c.includes('TÊN DỊP LỄ'))
       );
       if (isHeader) {
         headerIdx = i;
@@ -1511,11 +1514,13 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
     ? readSheetObjects(
         wb,
         targetModule === 'holidays' ? ['NGÀY LỄ NGHỈ', 'NGAY LE NGHI', firstVisibleSheet] : ['NGÀY LỄ NGHỈ', 'NGAY LE NGHI'],
-        targetModule === 'holidays' ? { requiredHeaderHints: ['NGÀY NGHỈ'] } : {}
+        targetModule === 'holidays'
+          ? { requiredHeaderHints: ['NGÀY NGHỈ', 'NGÀY BẮT ĐẦU NGHỈ', 'TÊN DỊP LỄ'] }
+          : {}
       )
     : null;
   if (targetModule === 'holidays' && !hlSheet) {
-    throw new Error("File Excel không đúng mẫu Ngày lễ nghỉ (không tìm thấy sheet 'NGÀY LỄ NGHỈ' hoặc cột 'NGÀY NGHỈ'). Vui lòng tải đúng File mẫu Ngày lễ nghỉ.");
+    throw new Error("File Excel không đúng mẫu Ngày lễ nghỉ (không tìm thấy sheet 'NGÀY LỄ NGHỈ' hoặc cột 'NGÀY BẮT ĐẦU NGHỈ' / 'NGÀY NGHỈ'). Vui lòng tải đúng File mẫu Ngày lễ nghỉ.");
   }
 
   const leadSheet = shouldRun('leads')
@@ -1662,10 +1667,15 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
       const branches = await tx.all('SELECT id, name FROM branches');
       const existingDates = new Set((await tx.all('SELECT holiday_date FROM holidays')).map((h) => String(h.holiday_date).slice(0, 10)));
       for (const r of hlSheet.rows) {
-        const d = normalizeDateFlexible(pickCol(r, ['NGÀY NGHỈ']));
-        const nm = String(pickCol(r, ['TÊN DỊP LỄ']) || '').trim();
-        if (!d || !nm) continue;
-        if (existingDates.has(d)) {
+        const startD = normalizeDateFlexible(pickCol(r, ['NGÀY BẮT ĐẦU NGHỈ', 'NGÀY BẮT ĐẦU', 'TỪ NGÀY', 'NGÀY NGHỈ']));
+        const endDRaw = normalizeDateFlexible(pickCol(r, ['NGÀY KẾT THÚC NGHỈ', 'NGÀY KẾT THÚC', 'ĐẾN NGÀY']));
+        const nm = String(pickCol(r, ['TÊN DỊP LỄ', 'TÊN ĐỢT NGHỈ']) || '').trim();
+        if (!startD || !nm) continue;
+        const endD = endDRaw && endDRaw >= startD ? endDRaw : startD;
+        let rangeDates;
+        try {
+          rangeDates = expandHolidayDateRange(startD, endD);
+        } catch {
           if (targetModule === 'holidays') summary.skipped += 1;
           continue;
         }
@@ -1673,14 +1683,21 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
         const matchedBranch = brText && brText !== 'tất cả'
           ? branches.find((b) => b.name.toLowerCase().includes(brText))
           : null;
-        await tx.run(
-          'INSERT INTO holidays (holiday_date, name, branch_id) VALUES (?, ?, ?) ON CONFLICT (holiday_date) DO NOTHING',
-          d,
-          nm,
-          matchedBranch ? matchedBranch.id : null
-        );
-        existingDates.add(d);
-        summary.importedHolidays += 1;
+        const newDates = rangeDates.filter((d) => !existingDates.has(d));
+        if (!newDates.length) {
+          if (targetModule === 'holidays') summary.skipped += 1;
+          continue;
+        }
+        for (const d of newDates) {
+          await tx.run(
+            'INSERT INTO holidays (holiday_date, name, branch_id) VALUES (?, ?, ?) ON CONFLICT (holiday_date) DO NOTHING',
+            d,
+            nm,
+            matchedBranch ? matchedBranch.id : null
+          );
+          existingDates.add(d);
+          summary.importedHolidays += 1;
+        }
       }
       if (summary.importedHolidays > 0) {
         await recalculateAllActiveEnrollments(tx);
@@ -1870,13 +1887,18 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
               excusedCount: 0,
             });
             const pkgNo = (enrCountByStudent.get(student.id) || 0) + 1;
+            const isCustomSessionsFlag =
+              (autoPiano && (totalSessions !== autoPiano.sessionsCount || rawTuition !== autoPiano.tuitionFee)) ||
+              (matchedCourse && (totalSessions !== matchedCourse.sessions_count || rawTuition !== matchedCourse.price))
+                ? 1
+                : 0;
             const enrInfo = await tx.run(
               `INSERT INTO enrollments (
                 student_id, course_id, teacher_id, branch_id, department, subject, class_format, level,
                 curriculum_name, course_name, is_custom_sessions, total_sessions, remaining_sessions,
                 fee_per_session, tuition_fee, discount_amount, final_fee, study_days, study_time, room,
                 start_date, expected_end_date, package_no
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
               student.id,
               matchedCourse ? matchedCourse.id : null,
               matchedTeacher ? matchedTeacher.id : null,
@@ -1887,6 +1909,7 @@ export async function importStudentsFromExcelBuffer(buffer, options = {}) {
               level,
               curriculumName,
               courseName,
+              isCustomSessionsFlag,
               totalSessions,
               totalSessions,
               perSession,

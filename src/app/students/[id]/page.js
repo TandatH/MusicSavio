@@ -3,10 +3,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { ArrowLeft, Award, BellRing, BookOpen, CalendarClock, Edit3, History, Link2, Plus, RefreshCw, Save, Sparkles, Trash2 } from 'lucide-react';
+import { ArrowLeft, Award, BellRing, BookOpen, CalendarClock, Edit3, History, Link2, Plus, RefreshCw, Save, SlidersHorizontal, Sparkles, Trash2 } from 'lucide-react';
 import { AppShell, apiJson, useApp } from '../../../components/AppShell';
 import { AttendanceBadge, DeptBadge, InvoiceBadge, ModalDialog } from '../../../components/UiPrimitives';
-import { EditEnrollmentModal, EnrollmentModal, FirstPackageRenewalModal, ReceiptModal, copyToClipboard, getFormatLabel, renderCurriculumOptions } from '../../../components/CenterModals';
+import { EditEnrollmentModal, EnrollmentModal, FirstPackageRenewalModal, FlexibleEnrollmentModal, ReceiptModal, copyToClipboard, getFormatLabel, renderCurriculumOptions } from '../../../components/CenterModals';
 import { getRenewalStatusMeta } from '../../../../lib/group-classes.mjs';
 import {
   CLASS_FORMATS,
@@ -27,6 +27,7 @@ function StudentDetailContent() {
   const isTeacher = user.role === 'teacher';
   const [data, setData] = useState(null);
   const [enrollOpen, setEnrollOpen] = useState(false);
+  const [flexOpen, setFlexOpen] = useState(false);
   const [renewPreset, setRenewPreset] = useState(null);
   const [renewalModalEnr, setRenewalModalEnr] = useState(null);
   const [editEnr, setEditEnr] = useState(null);
@@ -150,6 +151,15 @@ function StudentDetailContent() {
           )}
           {perms.canManageStudents && (
             <>
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ borderColor: 'var(--primary)', color: 'var(--primary)', background: 'var(--primary-soft)' }}
+                title="Sửa động: Thêm học viên vào khóa học có sẵn với số buổi & tiền/tiết tự do, tự nhảy tính tiền"
+                onClick={() => setFlexOpen(true)}
+              >
+                <SlidersHorizontal size={14} /> Sửa động
+              </button>
               <button type="button" className="btn btn-sm btn-primary" onClick={() => { setRenewPreset(null); setEnrollOpen(true); }}>
                 <Plus size={15} /> Đăng ký khóa mới
               </button>
@@ -253,6 +263,16 @@ function StudentDetailContent() {
       <section className="card" style={{ marginBottom: 16 }}>
         <div className="card-header">
           <h3 className="card-title">{isTeacher ? 'Lớp học tôi đang phụ trách' : 'Khóa học đang theo & Đổi ca / Đổi ngày'}</h3>
+          {perms.canManageStudents && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{ borderColor: 'var(--primary)', color: 'var(--primary)', background: 'var(--primary-soft)' }}
+              onClick={() => setFlexOpen(true)}
+            >
+              <SlidersHorizontal size={14} /> Sửa động (Thêm vào khóa linh động)
+            </button>
+          )}
         </div>
         <div className="list-stack">
           {enrollments.map((e) => (
@@ -265,6 +285,9 @@ function StudentDetailContent() {
                     {Number(e.package_no || 1) === 1 ? 'Gói đầu' : `Gói ${e.package_no}`}
                   </span>
                   <span className="badge badge-neutral">{e.class_format} • {e.level || 'Cơ bản'}</span>
+                  {Boolean(e.is_custom_sessions) && (
+                    <span className="badge badge-warning">Gói tùy chỉnh {e.total_sessions}b</span>
+                  )}
                   {Boolean(e.joined_existing_group) && (
                     <span className="badge badge-music">
                       Vào ghép nhóm sau{e.group_ref_start_date ? ` (nhóm mở ${formatDateVN(e.group_ref_start_date)})` : ''}
@@ -298,7 +321,7 @@ function StudentDetailContent() {
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => setNoteModal(e)}>Nhận xét</button>
                 {perms.canManageStudents && (
                   <>
-                    <button type="button" className="btn btn-sm" onClick={() => setEditEnr(e)}><CalendarClock size={13} /> Đổi ca / Đổi ngày</button>
+                    <button type="button" className="btn btn-sm" onClick={() => setEditEnr(e)}><CalendarClock size={13} /> Sửa khóa / Đổi ca</button>
                     <button type="button" className="btn btn-sm btn-success" onClick={() => { setRenewPreset(e); setEnrollOpen(true); }}><RefreshCw size={13} /> Gia hạn</button>
                     <button type="button" className="btn btn-sm btn-danger" onClick={() => deleteEnrollment(e)}>Xóa</button>
                   </>
@@ -485,6 +508,14 @@ function StudentDetailContent() {
       )}
 
       <EnrollmentModal open={enrollOpen} studentId={student.id} studentName={student.full_name} presetEnrollment={renewPreset} onClose={() => { setEnrollOpen(false); setRenewPreset(null); }} onSaved={load} />
+      <FlexibleEnrollmentModal
+        open={flexOpen}
+        studentId={student.id}
+        studentName={student.full_name}
+        defaultBranchId={student.branch_id || 1}
+        onClose={() => setFlexOpen(false)}
+        onSaved={load}
+      />
       <FirstPackageRenewalModal
         open={Boolean(renewalModalEnr)}
         enrollment={renewalModalEnr}
@@ -597,14 +628,19 @@ function CurriculumChangeModal({ enrollment, studentId, onClose, onSaved }) {
     if (!enrollment) return;
     const matched = findCurriculumInfo(enrollment.curriculum_name || '');
     const initFormat = normalizeClassFormat(enrollment.class_format || 'Nhóm', enrollment.level || '');
+    const initAllowed = matched ? getAllowedSessionsForSelection(matched.name, initFormat) : [];
+    const initSess = Number(enrollment.total_sessions || 12);
+    const isCustomPkg =
+      Boolean(enrollment.is_custom_sessions) ||
+      (initAllowed.length > 0 && !initAllowed.includes(initSess));
     setName(matched ? matched.name : (enrollment.curriculum_name || 'HP 1A'));
     setCustomMode(Boolean(enrollment.curriculum_name && !matched));
     setLevel(matched ? matched.level : (enrollment.level || ''));
     setClassFormat(initFormat);
-    setTotalSessions(enrollment.total_sessions || 12);
+    setTotalSessions(initSess);
     setDate(todayISO());
     setNote('');
-    setAutoUpgrade(true);
+    setAutoUpgrade(!isCustomPkg);
     setSyncInvoice(true);
   }, [enrollment]);
 
@@ -740,10 +776,10 @@ function CurriculumChangeModal({ enrollment, studentId, onClose, onSaved }) {
 
         <div className="field">
           <label>3. Số buổi</label>
-          {matchedCurr ? (
+          {matchedCurr && autoUpgrade && allowedSessions.includes(Number(totalSessions)) ? (
             <select
               className="select"
-              value={allowedSessions.includes(Number(totalSessions)) ? String(totalSessions) : String(allowedSessions[0])}
+              value={String(totalSessions)}
               onChange={(e) => setTotalSessions(Number(e.target.value))}
             >
               {allowedSessions.map((s) => (
@@ -751,7 +787,7 @@ function CurriculumChangeModal({ enrollment, studentId, onClose, onSaved }) {
               ))}
             </select>
           ) : (
-            <input className="input" type="number" min="1" value={totalSessions} onChange={(e) => setTotalSessions(Number(e.target.value))} />
+            <input className="input" type="number" min="1" value={totalSessions} onChange={(e) => setTotalSessions(Math.max(1, Number(e.target.value) || 1))} />
           )}
         </div>
 

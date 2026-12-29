@@ -64,7 +64,7 @@ export async function POST(req) {
   const rawCurriculum = String(body.curriculum_name || '').trim();
   const isCustom = body.is_custom_sessions ? 1 : 0;
   const resolvedPiano =
-    rawCurriculum && body.auto_resolve_course !== false
+    !isCustom && rawCurriculum && body.auto_resolve_course !== false
       ? await ensureResolvedPianoCourse(db, {
           curriculumName: rawCurriculum,
           classFormat: body.class_format || '',
@@ -77,24 +77,37 @@ export async function POST(req) {
   const course = effectiveCourseId ? await db.get('SELECT * FROM courses WHERE id = ?', effectiveCourseId) : null;
   const totalSessions = Math.max(
     1,
-    Number(body.total_sessions) || resolvedPiano?.sessionsCount || (course ? course.sessions_count : 12)
+    Math.round(Number(body.total_sessions) || resolvedPiano?.sessionsCount || (course ? course.sessions_count : 12))
   );
 
-  let feePerSession = Number(body.fee_per_session) || 0;
-  let tuitionFee = Number(body.tuition_fee) || 0;
-  if (resolvedPiano && !isCustom && !tuitionFee) {
+  const hasExplicitFeePerSession =
+    body.fee_per_session !== undefined && body.fee_per_session !== null && body.fee_per_session !== '';
+  const hasExplicitTuitionFee =
+    body.tuition_fee !== undefined && body.tuition_fee !== null && body.tuition_fee !== '';
+
+  let feePerSession = hasExplicitFeePerSession ? Math.max(0, Math.round(Number(body.fee_per_session) || 0)) : 0;
+  let tuitionFee = hasExplicitTuitionFee ? Math.max(0, Math.round(Number(body.tuition_fee) || 0)) : 0;
+
+  if (isCustom) {
+    if (!hasExplicitFeePerSession && !hasExplicitTuitionFee && course) {
+      feePerSession = Math.round(course.price / Math.max(1, course.sessions_count));
+      tuitionFee = feePerSession * totalSessions;
+    } else if (hasExplicitFeePerSession && !hasExplicitTuitionFee) {
+      tuitionFee = feePerSession * totalSessions;
+    } else if (!hasExplicitFeePerSession && hasExplicitTuitionFee) {
+      feePerSession = Math.round(tuitionFee / Math.max(1, totalSessions));
+    } else if (hasExplicitFeePerSession && hasExplicitTuitionFee) {
+      // Preserve explicit tuition_fee (already feePerSession * totalSessions when auto-calculated in UI)
+      tuitionFee = Math.max(0, Math.round(Number(body.tuition_fee) || 0));
+    } else {
+      tuitionFee = feePerSession * totalSessions;
+    }
+  } else if (resolvedPiano && !tuitionFee) {
     tuitionFee = resolvedPiano.tuitionFee;
     feePerSession = resolvedPiano.feePerSession;
-  } else if (course && !isCustom && !tuitionFee) {
+  } else if (course && !tuitionFee) {
     tuitionFee = course.price;
     feePerSession = Math.round(course.price / Math.max(1, course.sessions_count));
-  } else if (isCustom) {
-    if (!feePerSession && resolvedPiano) {
-      feePerSession = resolvedPiano.feePerSession;
-    } else if (!feePerSession && course) {
-      feePerSession = Math.round(course.price / Math.max(1, course.sessions_count));
-    }
-    tuitionFee = feePerSession * totalSessions;
   } else if (tuitionFee && !feePerSession) {
     feePerSession = Math.round(tuitionFee / totalSessions);
   }

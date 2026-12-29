@@ -2,10 +2,10 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { ArrowDown, ArrowUp, ArrowUpDown, BellRing, Download, ExternalLink, Filter, Link2, Plus, RotateCcw } from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowUpDown, BellRing, Download, ExternalLink, Filter, Link2, Plus, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { AppShell, apiJson, useApp } from '../../components/AppShell';
 import { DeptBadge } from '../../components/UiPrimitives';
-import { EnrollmentModal, FirstPackageRenewalModal, StudentFormModal, copyToClipboard } from '../../components/CenterModals';
+import { EditEnrollmentModal, EnrollmentModal, FirstPackageRenewalModal, FlexibleEnrollmentModal, StudentFormModal, copyToClipboard } from '../../components/CenterModals';
 import { getRenewalStatusMeta } from '../../../lib/group-classes.mjs';
 import { ExcelModuleActions } from '../../components/ExcelModuleActions';
 import { PrintPageButton } from '../../components/PrintButton';
@@ -41,6 +41,8 @@ function StudentsContent() {
   const [enrollTarget, setEnrollTarget] = useState(null);
   const [renewPreset, setRenewPreset] = useState(null);
   const [renewalModalTarget, setRenewalModalTarget] = useState(null);
+  const [editEnrTarget, setEditEnrTarget] = useState(null);
+  const [flexTarget, setFlexTarget] = useState(null);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
 
   const load = useCallback(async () => {
@@ -581,6 +583,25 @@ function StudentsContent() {
                                   <BellRing size={13} /> {Number(activeEnr.package_no || 1) === 1 ? 'Báo gói đầu' : 'Gia hạn'}
                                 </button>
                               )}
+                              {activeEnr && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  title="Sửa số buổi, học phí, giáo viên hoặc đổi ca/ngày"
+                                  onClick={() => setEditEnrTarget(activeEnr)}
+                                >
+                                  Sửa khóa
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                style={{ borderColor: 'var(--primary)', color: 'var(--primary)', background: 'var(--primary-soft)' }}
+                                title="Sửa động: Thêm học viên vào khóa học có sẵn với số buổi & số tiền/tiết tự do, tự nhảy tính tiền"
+                                onClick={() => setFlexTarget(s)}
+                              >
+                                <SlidersHorizontal size={13} /> Sửa động
+                              </button>
                               <button type="button" className="btn btn-sm" onClick={() => { setEditStudent(s); setFormOpen(true); }}>Sửa</button>
                               <button type="button" className="btn btn-sm" onClick={() => { setRenewPreset(null); setEnrollTarget(s); }}>+ Khóa</button>
                             </>
@@ -614,6 +635,15 @@ function StudentsContent() {
             setRenewPreset(enr);
             setEnrollTarget(renewalModalTarget?.student || null);
           }}
+        />
+        <EditEnrollmentModal enrollment={editEnrTarget} onClose={() => setEditEnrTarget(null)} onSaved={load} />
+        <FlexibleEnrollmentModal
+          open={Boolean(flexTarget)}
+          studentId={flexTarget?.id}
+          studentName={flexTarget?.full_name}
+          defaultBranchId={flexTarget?.branch_id || 1}
+          onClose={() => setFlexTarget(null)}
+          onSaved={load}
         />
       </div>
     </>

@@ -3,7 +3,7 @@ import { getParentPortalData } from '../../../lib/center-service.mjs';
 import { AttendanceBadge, DeptBadge, InvoiceBadge } from '../../../components/UiPrimitives';
 import { ParentRenewalCard } from '../../../components/ParentRenewalCard';
 import { PrintPageButton } from '../../../components/PrintButton';
-import { formatDateVN, formatMoney, formatStudyDays } from '../../../lib/format';
+import { formatDateVN, formatHolidayRangeVN, formatMoney, formatStudyDays, groupHolidayRanges } from '../../../lib/format';
 
 export const dynamic = 'force-dynamic';
 
@@ -24,6 +24,7 @@ export default async function ParentPortalPage({ params }) {
   }
 
   const { student, enrollments, curriculumHistory = [], attendance, notes, homework, invoices, payments, holidays, settings } = data;
+  const holidayRanges = groupHolidayRanges(holidays);
   const activeEnr = enrollments.filter((e) => e.status === 'Đang học');
   const renewalAlertEnrs = activeEnr.filter(
     (e) =>
@@ -272,12 +273,15 @@ export default async function ParentPortalPage({ params }) {
         )}
       </section>
 
-      {holidays.length > 0 && (
+      {holidayRanges.length > 0 && (
         <section className="card" style={{ marginTop: 14 }}>
           <h2 className="card-title" style={{ marginBottom: 10 }}>Lịch nghỉ lễ của trung tâm</h2>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            {holidays.map((h) => (
-              <span key={h.id} className="badge badge-warning">{formatDateVN(h.holiday_date)} — {h.name}</span>
+            {holidayRanges.map((h) => (
+              <span key={h.key} className="badge badge-warning">
+                {formatHolidayRangeVN(h.start_date, h.end_date)}
+                {h.days > 1 ? ` (${h.days} ngày)` : ''} — {h.name}
+              </span>
             ))}
           </div>
         </section>

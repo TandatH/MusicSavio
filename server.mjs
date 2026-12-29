@@ -18,6 +18,7 @@ import {
   addDays,
   calculateCourseSchedule,
   daysBetweenISO,
+  expandHolidayDateRange,
   parseISODate,
   parseStudyDays,
   toISODate,
@@ -1460,14 +1461,36 @@ export function createAppServer({ dbPath = DEFAULT_DB_PATH } = {}) {
     if (pathname === '/api/holidays' && method === 'POST') {
       if (!requirePerm(user, res, 'canManageCourses')) return;
       const body = await readJsonBody(req);
-      if (!body.holiday_date || !body.name) return sendError(res, 400, 'Vui lòng chọn ngày lễ và nhập tên');
-      db.prepare('INSERT OR REPLACE INTO holidays (holiday_date, name, branch_id) VALUES (?, ?, ?)').run(
-        String(body.holiday_date).slice(0, 10),
-        body.name.trim(),
-        body.branch_id ? Number(body.branch_id) : null
-      );
+      const startDate = String(body.start_date || body.holiday_date || '').trim().slice(0, 10);
+      const endDate = String(body.end_date || startDate).trim().slice(0, 10);
+      const name = String(body.name || '').trim();
+      if (!startDate || !name) return sendError(res, 400, 'Vui lòng chọn ngày bắt đầu nghỉ và nhập tên dịp lễ');
+      let dates;
+      try {
+        dates = expandHolidayDateRange(startDate, endDate);
+      } catch (rangeErr) {
+        return sendError(res, 400, rangeErr.message);
+      }
+      const branchId = body.branch_id ? Number(body.branch_id) : null;
+      const stmt = db.prepare('INSERT OR REPLACE INTO holidays (holiday_date, name, branch_id) VALUES (?, ?, ?)');
+      for (const d of dates) {
+        stmt.run(d, name, branchId);
+      }
       recalculateAllActiveEnrollments(db);
-      return sendJson(res, 201, { ok: true });
+      return sendJson(res, 201, { ok: true, count: dates.length, start_date: startDate, end_date: endDate, dates });
+    }
+
+    if (pathname === '/api/holidays' && method === 'DELETE') {
+      if (!requirePerm(user, res, 'canManageCourses')) return;
+      const body = await readJsonBody(req);
+      const queryIds = urlObj.searchParams.get('ids');
+      const rawIds = queryIds ? queryIds.split(',') : Array.isArray(body?.ids) ? body.ids : [];
+      const ids = Array.from(new Set(rawIds.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0)));
+      if (!ids.length) return sendError(res, 400, 'Danh sách ID ngày lễ không hợp lệ');
+      const placeholders = ids.map(() => '?').join(', ');
+      db.prepare(`DELETE FROM holidays WHERE id IN (${placeholders})`).run(...ids);
+      recalculateAllActiveEnrollments(db);
+      return sendJson(res, 200, { ok: true, deleted: ids.length });
     }
 
     const holIdMatch = pathname.match(/^\/api\/holidays\/(\d+)$/);

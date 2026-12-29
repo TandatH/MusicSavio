@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, BellRing, CheckCircle2, Copy, Printer, RefreshCw, Sparkles, Users } from 'lucide-react';
+import { AlertTriangle, BellRing, Calculator, CheckCircle2, Copy, Printer, RefreshCw, SlidersHorizontal, Sparkles, Users } from 'lucide-react';
 import { apiJson, useApp } from './AppShell';
 import { InvoiceBadge, ModalDialog } from './UiPrimitives';
 import { buildFeeNoticeMessage, buildFirstPackageRenewalMessage, formatDateVN, formatMoney, formatStudyDays, todayISO } from '../lib/format';
@@ -12,7 +12,7 @@ import {
   isGroupClassFormat,
   previewMidGroupJoinPlan,
 } from '../../lib/group-classes.mjs';
-import { nextStudyDateAfter } from '../../lib/schedule.mjs';
+import { calculateCourseSchedule, nextStudyDateAfter } from '../../lib/schedule.mjs';
 import {
   CLASS_FORMATS,
   PIANO_CURRICULUMS,
@@ -1169,7 +1169,7 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
   const allowedSessions = matchedCurr
     ? getAllowedSessionsForSelection(matchedCurr.name, classFormat)
     : [8, 12, 24, 30, 57];
-  const computedTuition = isCustom || enrollMode === 'custom_sessions' ? Number(totalSessions) * Number(feePerSession) : Number(tuitionFee);
+  const computedTuition = Number(tuitionFee) || 0;
   const finalAmount = Math.max(0, computedTuition - (Number(discountAmount) || 0));
 
   const joinPlanPreview =
@@ -1507,7 +1507,20 @@ export function EnrollmentModal({ open, studentId, studentName, presetEnrollment
         </div>
         <div className="field">
           <label>Tổng học phí (đ)</label>
-          <input className="input" type="number" step="1000" value={computedTuition} onChange={(e) => setTuitionFee(Number(e.target.value) || 0)} />
+          <input
+            className="input"
+            type="number"
+            min="0"
+            step="1000"
+            value={tuitionFee}
+            onChange={(e) => {
+              const v = Math.max(0, Number(e.target.value) || 0);
+              setTuitionFee(v);
+              if (isCustom || enrollMode === 'custom_sessions') {
+                setFeePerSession(Math.round(v / Math.max(1, Number(totalSessions) || 1)));
+              }
+            }}
+          />
         </div>
         <div className="field">
           <label>Giảm học phí (đ)</label>
@@ -1739,35 +1752,69 @@ export function ReceiptModal({ invoiceId, onClose }) {
 
 export function EditEnrollmentModal({ enrollment, onClose, onSaved }) {
   const { meta, toast } = useApp();
+  const [pricingMode, setPricingMode] = useState('standard'); // 'standard' | 'custom'
   const [teacherId, setTeacherId] = useState('');
   const [days, setDays] = useState(['2', '4']);
   const [studyTime, setStudyTime] = useState('');
   const [room, setRoom] = useState('');
+  const [courseName, setCourseName] = useState('');
   const [classFormat, setClassFormat] = useState('Nhóm');
   const [level, setLevel] = useState('');
   const [curriculumName, setCurriculumName] = useState('');
   const [status, setStatus] = useState('Đang học');
   const [startDate, setStartDate] = useState('');
   const [totalSessions, setTotalSessions] = useState(12);
+  const [feePerSession, setFeePerSession] = useState(0);
+  const [tuitionFee, setTuitionFee] = useState(0);
+  const [discountAmount, setDiscountAmount] = useState(0);
   const [syncInvoice, setSyncInvoice] = useState(true);
   const [changeReason, setChangeReason] = useState('');
   const [conflicts, setConflicts] = useState([]);
 
   useEffect(() => {
     if (!enrollment) return;
+    const normFmt = normalizeClassFormat(enrollment.class_format || 'Nhóm', enrollment.level || '');
+    const initCurrName = enrollment.curriculum_name || '';
+    const initMatched = findCurriculumInfo(initCurrName);
+    const initAllowedSessions = initMatched
+      ? getAllowedSessionsForSelection(initMatched.name, normFmt)
+      : [];
+    const initSess = Number(enrollment.total_sessions || 12);
+    const initTuition = Number(enrollment.tuition_fee || 0);
+    const initResolved = initMatched
+      ? resolvePianoCourse({
+          curriculumName: initMatched.name,
+          classFormat: normFmt,
+          sessionsCount: initSess,
+          dbCourses: meta?.courses || [],
+        })
+      : null;
+    const isAlreadyCustom =
+      Boolean(enrollment.is_custom_sessions) ||
+      !initMatched ||
+      (initAllowedSessions.length > 0 && !initAllowedSessions.includes(initSess)) ||
+      (initResolved && initTuition > 0 && initTuition !== Number(initResolved.tuitionFee || 0));
+
+    setPricingMode(isAlreadyCustom ? 'custom' : 'standard');
     setTeacherId(enrollment.teacher_id ? String(enrollment.teacher_id) : '');
     setDays(String(enrollment.study_days || '2,4').split(',').map((s) => s.trim()).filter(Boolean));
     setStudyTime(enrollment.study_time || '17:00-17:45');
     setRoom(enrollment.room || '');
-    setClassFormat(normalizeClassFormat(enrollment.class_format || 'Nhóm', enrollment.level || ''));
+    setCourseName(enrollment.course_name || '');
+    setClassFormat(normFmt);
     setLevel(enrollment.level || '');
-    setCurriculumName(enrollment.curriculum_name || '');
+    setCurriculumName(initCurrName);
     setStatus(enrollment.status || 'Đang học');
     setStartDate(enrollment.start_date || todayISO());
-    setTotalSessions(enrollment.total_sessions || 12);
+    setTotalSessions(initSess);
+    setFeePerSession(
+      Number(enrollment.fee_per_session || 0) || Math.round(initTuition / Math.max(1, initSess))
+    );
+    setTuitionFee(initTuition);
+    setDiscountAmount(Number(enrollment.discount_amount || 0));
     setSyncInvoice(true);
     setChangeReason('');
-  }, [enrollment]);
+  }, [enrollment, meta]);
 
   useEffect(() => {
     if (!enrollment || status !== 'Đang học') {
@@ -1796,6 +1843,7 @@ export function EditEnrollmentModal({ enrollment, onClose, onSaved }) {
 
   const toggleDay = (d) => setDays((prev) => (prev.includes(d) ? prev.filter((x) => x !== d) : [...prev, d]));
 
+  const isCustomMode = pricingMode === 'custom';
   const matchedEditCurr = findCurriculumInfo(curriculumName);
   const editAllowedFormats = matchedEditCurr
     ? getAllowedFormatsForCurriculum(matchedEditCurr.name)
@@ -1804,22 +1852,75 @@ export function EditEnrollmentModal({ enrollment, onClose, onSaved }) {
     ? getAllowedSessionsForSelection(matchedEditCurr.name, classFormat)
     : [8, 12, 24, 30, 57];
 
-  const resolvedPreview = matchedEditCurr
-    ? resolvePianoCourse({
+  const resolvedPreview =
+    !isCustomMode && matchedEditCurr
+      ? resolvePianoCourse({
+          curriculumName: matchedEditCurr.name,
+          classFormat,
+          sessionsCount: Number(totalSessions),
+          dbCourses: meta?.courses || [],
+        })
+      : null;
+
+  const effectiveSessions = isCustomMode
+    ? Math.max(1, Number(totalSessions) || 1)
+    : resolvedPreview
+    ? resolvedPreview.sessionsCount
+    : Math.max(1, Number(totalSessions) || 1);
+  const effectiveTuition = isCustomMode
+    ? Math.max(0, Number(tuitionFee) || 0)
+    : resolvedPreview
+    ? resolvedPreview.tuitionFee
+    : Math.max(0, Number(tuitionFee) || 0);
+  const effectiveDiscount = isCustomMode
+    ? Math.max(0, Number(discountAmount) || 0)
+    : Math.max(0, Number(enrollment.discount_amount || 0));
+  const effectiveFeePerSession = isCustomMode
+    ? Math.max(0, Number(feePerSession) || 0)
+    : resolvedPreview
+    ? resolvedPreview.feePerSession
+    : Math.round(effectiveTuition / Math.max(1, effectiveSessions));
+  const effectiveFinalFee = Math.max(0, effectiveTuition - effectiveDiscount);
+  const effectiveCourseName = isCustomMode
+    ? (courseName.trim() || enrollment.course_name)
+    : resolvedPreview
+    ? resolvedPreview.courseName
+    : (courseName.trim() || enrollment.course_name);
+  const projectedRemaining = Math.max(0, effectiveSessions - Number(enrollment.used_sessions || 0));
+
+  const initialNormFmt = normalizeClassFormat(enrollment.class_format || 'Nhóm', enrollment.level || '');
+  const standardVarsChanged =
+    !isCustomMode &&
+    ((resolvedPreview?.curriculumName || curriculumName) !== (enrollment.curriculum_name || '') ||
+      (resolvedPreview?.classFormat || classFormat) !== initialNormFmt ||
+      Number(effectiveSessions) !== Number(enrollment.total_sessions || 0));
+
+  const pricingOrSessionsChanged =
+    effectiveCourseName !== enrollment.course_name ||
+    Number(effectiveSessions) !== Number(enrollment.total_sessions || 0) ||
+    Number(effectiveFinalFee) !== Number(enrollment.final_fee || 0) ||
+    Number(effectiveTuition) !== Number(enrollment.tuition_fee || 0) ||
+    Number(effectiveDiscount) !== Number(enrollment.discount_amount || 0);
+
+  const switchPricingMode = (nextMode) => {
+    setPricingMode(nextMode);
+    if (nextMode === 'standard' && matchedEditCurr) {
+      const nextRes = resolvePianoCourse({
         curriculumName: matchedEditCurr.name,
         classFormat,
         sessionsCount: Number(totalSessions),
         dbCourses: meta?.courses || [],
-      })
-    : null;
-
-  const previewFinalFee = resolvedPreview
-    ? Math.max(0, resolvedPreview.tuitionFee - Number(enrollment.discount_amount || 0))
-    : null;
-  const courseWillChange =
-    resolvedPreview &&
-    (resolvedPreview.courseName !== enrollment.course_name ||
-      Number(previewFinalFee) !== Number(enrollment.final_fee || 0));
+      });
+      if (nextRes) {
+        setClassFormat(nextRes.classFormat);
+        setLevel(nextRes.level);
+        setTotalSessions(nextRes.sessionsCount);
+        setCourseName(nextRes.courseName);
+        setFeePerSession(nextRes.feePerSession);
+        setTuitionFee(nextRes.tuitionFee);
+      }
+    }
+  };
 
   const submit = async (e) => {
     e.preventDefault();
@@ -1828,27 +1929,51 @@ export function EditEnrollmentModal({ enrollment, onClose, onSaved }) {
       return;
     }
     try {
+      const payload = isCustomMode
+        ? {
+            teacher_id: teacherId || null,
+            study_days: days.join(','),
+            study_time: studyTime,
+            room,
+            course_name: effectiveCourseName,
+            class_format: classFormat,
+            level,
+            curriculum_name: curriculumName,
+            status,
+            start_date: startDate,
+            is_custom_sessions: true,
+            total_sessions: effectiveSessions,
+            fee_per_session: effectiveFeePerSession,
+            tuition_fee: effectiveTuition,
+            discount_amount: effectiveDiscount,
+            auto_upgrade_course: false,
+            sync_invoice: syncInvoice,
+            change_reason: changeReason,
+          }
+        : {
+            teacher_id: teacherId || null,
+            study_days: days.join(','),
+            study_time: studyTime,
+            room,
+            class_format: standardVarsChanged && resolvedPreview ? resolvedPreview.classFormat : enrollment.class_format,
+            level: standardVarsChanged && resolvedPreview ? resolvedPreview.level : level,
+            curriculum_name: standardVarsChanged && resolvedPreview ? resolvedPreview.curriculumName : curriculumName,
+            status,
+            start_date: startDate,
+            is_custom_sessions: false,
+            total_sessions: standardVarsChanged ? effectiveSessions : Number(enrollment.total_sessions || effectiveSessions),
+            auto_upgrade_course: Boolean(standardVarsChanged && resolvedPreview),
+            sync_invoice: syncInvoice,
+            change_reason: changeReason,
+          };
+
       const res = await apiJson(`/api/enrollments/${enrollment.id}`, {
         method: 'PUT',
-        body: {
-          teacher_id: teacherId || null,
-          study_days: days.join(','),
-          study_time: studyTime,
-          room,
-          class_format: resolvedPreview ? resolvedPreview.classFormat : classFormat,
-          level: resolvedPreview ? resolvedPreview.level : level,
-          curriculum_name: resolvedPreview ? resolvedPreview.curriculumName : curriculumName,
-          status,
-          start_date: startDate,
-          total_sessions: resolvedPreview ? resolvedPreview.sessionsCount : Number(totalSessions),
-          auto_upgrade_course: Boolean(resolvedPreview),
-          sync_invoice: syncInvoice,
-          change_reason: changeReason,
-        },
+        body: payload,
       });
       toast(
         res.invoiceSync?.updated
-          ? `Đã cập nhật ${res.enrollment?.course_name} & đồng bộ hóa đơn + Cổng Phụ huynh`
+          ? `Đã cập nhật ${res.enrollment?.course_name} (${res.enrollment?.total_sessions}b) & đồng bộ hóa đơn + Cổng Phụ huynh`
           : 'Đã cập nhật khóa học & lịch sử học viên',
         'success'
       );
@@ -1860,22 +1985,41 @@ export function EditEnrollmentModal({ enrollment, onClose, onSaved }) {
   };
 
   return (
-    <ModalDialog open={Boolean(enrollment)} title={`Đổi ca / Đổi ngày / Sửa khóa: ${enrollment.course_name}`} onClose={onClose} maxWidth={760}>
+    <ModalDialog open={Boolean(enrollment)} title={`Đổi ca / Đổi ngày / Sửa khóa: ${enrollment.course_name}`} onClose={onClose} maxWidth={780}>
       <form onSubmit={submit} className="form-grid">
         <div
           className="field field-full"
           style={{
             padding: 12,
             borderRadius: 10,
-            background: 'var(--primary-soft)',
-            border: '1px solid var(--border-strong)',
+            background: isCustomMode ? 'var(--bg-subtle)' : 'var(--primary-soft)',
+            border: isCustomMode ? '1px solid var(--primary)' : '1px solid var(--border-strong)',
             display: 'grid',
             gap: 10,
           }}
         >
-          <strong style={{ fontSize: 13, color: 'var(--primary)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <Sparkles size={15} /> Giáo trình • Hình thức • Số buổi (đổi sẽ tự động nâng khóa &amp; tính lại học phí)
-          </strong>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+            <strong style={{ fontSize: 13, color: 'var(--primary)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <Sparkles size={15} /> Chế độ số buổi &amp; học phí khóa học
+            </strong>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className={`btn btn-sm ${!isCustomMode ? 'btn-primary' : ''}`}
+                onClick={() => switchPricingMode('standard')}
+              >
+                Theo bảng giá chuẩn
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${isCustomMode ? 'btn-primary' : ''}`}
+                onClick={() => switchPricingMode('custom')}
+              >
+                Tự do điền số buổi &amp; số tiền
+              </button>
+            </div>
+          </div>
+
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: 10 }}>
             <div className="field" style={{ margin: 0 }}>
               <label>Giáo trình</label>
@@ -1886,17 +2030,24 @@ export function EditEnrollmentModal({ enrollment, onClose, onSaved }) {
                   if (e.target.value === '__custom__') {
                     setCurriculumName('');
                   } else {
-                    const nextRes = resolvePianoCourse({
-                      curriculumName: e.target.value,
-                      classFormat,
-                      sessionsCount: totalSessions,
-                      dbCourses: meta?.courses || [],
-                    });
+                    const picked = findCurriculumInfo(e.target.value);
                     setCurriculumName(e.target.value);
-                    if (nextRes) {
-                      setClassFormat(nextRes.classFormat);
-                      setLevel(nextRes.level);
-                      setTotalSessions(nextRes.sessionsCount);
+                    if (picked) setLevel(picked.level);
+                    if (!isCustomMode) {
+                      const nextRes = resolvePianoCourse({
+                        curriculumName: e.target.value,
+                        classFormat,
+                        sessionsCount: totalSessions,
+                        dbCourses: meta?.courses || [],
+                      });
+                      if (nextRes) {
+                        setClassFormat(nextRes.classFormat);
+                        setLevel(nextRes.level);
+                        setTotalSessions(nextRes.sessionsCount);
+                        setCourseName(nextRes.courseName);
+                        setFeePerSession(nextRes.feePerSession);
+                        setTuitionFee(nextRes.tuitionFee);
+                      }
                     }
                   }
                 }}
@@ -1913,36 +2064,68 @@ export function EditEnrollmentModal({ enrollment, onClose, onSaved }) {
                 onChange={(e) => {
                   const nextFmt = e.target.value;
                   setClassFormat(nextFmt);
-                  if (matchedEditCurr) {
+                  if (!isCustomMode && matchedEditCurr) {
                     const nextRes = resolvePianoCourse({
                       curriculumName: matchedEditCurr.name,
                       classFormat: nextFmt,
                       sessionsCount: totalSessions,
                       dbCourses: meta?.courses || [],
                     });
-                    if (nextRes) setTotalSessions(nextRes.sessionsCount);
+                    if (nextRes) {
+                      setTotalSessions(nextRes.sessionsCount);
+                      setCourseName(nextRes.courseName);
+                      setFeePerSession(nextRes.feePerSession);
+                      setTuitionFee(nextRes.tuitionFee);
+                    }
                   }
                 }}
               >
-                {editAllowedFormats.map((fmt) => (
+                {(isCustomMode ? CLASS_FORMATS.map((f) => f.value) : editAllowedFormats).map((fmt) => (
                   <option key={fmt} value={fmt}>{getFormatLabel(fmt)}</option>
                 ))}
               </select>
             </div>
             <div className="field" style={{ margin: 0 }}>
-              <label>Tổng số buổi</label>
-              {matchedEditCurr ? (
+              <label>{isCustomMode ? 'Tổng số buổi (tự nhập) *' : 'Tổng số buổi'}</label>
+              {!isCustomMode && matchedEditCurr ? (
                 <select
                   className="select"
                   value={editAllowedSessions.includes(Number(totalSessions)) ? String(totalSessions) : String(editAllowedSessions[0])}
-                  onChange={(e) => setTotalSessions(Number(e.target.value))}
+                  onChange={(e) => {
+                    const nextSess = Number(e.target.value);
+                    setTotalSessions(nextSess);
+                    const nextRes = resolvePianoCourse({
+                      curriculumName: matchedEditCurr.name,
+                      classFormat,
+                      sessionsCount: nextSess,
+                      dbCourses: meta?.courses || [],
+                    });
+                    if (nextRes) {
+                      setCourseName(nextRes.courseName);
+                      setFeePerSession(nextRes.feePerSession);
+                      setTuitionFee(nextRes.tuitionFee);
+                    }
+                  }}
                 >
                   {editAllowedSessions.map((s) => (
                     <option key={s} value={s}>{s} buổi</option>
                   ))}
                 </select>
               ) : (
-                <input className="input" type="number" min="1" value={totalSessions} onChange={(e) => setTotalSessions(Number(e.target.value))} />
+                <input
+                  className="input"
+                  type="number"
+                  min="1"
+                  required
+                  value={totalSessions}
+                  onChange={(e) => {
+                    const nextSess = Math.max(1, Number(e.target.value) || 1);
+                    setTotalSessions(nextSess);
+                    if (isCustomMode) {
+                      setTuitionFee(nextSess * Math.max(0, Number(feePerSession) || 0));
+                    }
+                  }}
+                />
               )}
             </div>
           </div>
@@ -1960,26 +2143,109 @@ export function EditEnrollmentModal({ enrollment, onClose, onSaved }) {
             </div>
           )}
 
-          {resolvedPreview && (
-            <div style={{ padding: '8px 10px', borderRadius: 8, background: 'var(--bg-surface)', fontSize: 13, display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-              <div>
-                Khóa học: <strong style={{ color: 'var(--primary)' }}>{resolvedPreview.courseName}</strong> ({resolvedPreview.level} • {resolvedPreview.classFormat} • {resolvedPreview.sessionsCount}b)
+          {isCustomMode && (
+            <>
+              <div className="field" style={{ margin: 0 }}>
+                <label>Chọn nhanh từ khóa học đã có (tùy chọn — tự điền đơn giá/tiết)</label>
+                <select
+                  className="select"
+                  value=""
+                  onChange={(e) => {
+                    const c = (meta?.courses || []).find((x) => String(x.id) === e.target.value);
+                    if (!c) return;
+                    const per = Math.round(Number(c.price || 0) / Math.max(1, Number(c.sessions_count || 1)));
+                    setCourseName(c.name);
+                    if (c.class_format) setClassFormat(c.class_format);
+                    if (c.level) setLevel(c.level);
+                    setFeePerSession(per);
+                    setTuitionFee(Math.max(1, Number(totalSessions) || 1) * per);
+                  }}
+                >
+                  <option value="">-- Giữ khóa hiện tại hoặc chọn khóa có sẵn để lấy đơn giá/tiết --</option>
+                  {(meta?.courses || []).map((c) => {
+                    const per = Math.round(Number(c.price || 0) / Math.max(1, Number(c.sessions_count || 1)));
+                    return (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.subject} • {c.class_format} • {c.sessions_count}b • {formatMoney(per)}/tiết)
+                      </option>
+                    );
+                  })}
+                </select>
               </div>
-              <div>
-                Thành tiền: <strong style={{ color: 'var(--primary)' }}>{formatMoney(previewFinalFee)}</strong>
-                {courseWillChange && (
-                  <span style={{ fontSize: 12, color: 'var(--text-muted)', marginLeft: 6 }}>
-                    (cũ: {formatMoney(enrollment.final_fee)})
-                  </span>
-                )}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(155px, 1fr))', gap: 10 }}>
+              <div className="field" style={{ margin: 0 }}>
+                <label>Đơn giá / buổi (đ)</label>
+                <input
+                  className="input"
+                  type="number"
+                  min="0"
+                  step="1000"
+                  value={feePerSession}
+                  onChange={(e) => {
+                    const nextPer = Math.max(0, Number(e.target.value) || 0);
+                    setFeePerSession(nextPer);
+                    setTuitionFee(Math.max(1, Number(totalSessions) || 1) * nextPer);
+                  }}
+                />
+              </div>
+              <div className="field" style={{ margin: 0 }}>
+                <label>Tổng học phí (đ) *</label>
+                <input
+                  className="input"
+                  type="number"
+                  min="0"
+                  step="1000"
+                  value={tuitionFee}
+                  onChange={(e) => {
+                    const nextTuition = Math.max(0, Number(e.target.value) || 0);
+                    setTuitionFee(nextTuition);
+                    setFeePerSession(Math.round(nextTuition / Math.max(1, Number(totalSessions) || 1)));
+                  }}
+                />
+              </div>
+              <div className="field" style={{ margin: 0 }}>
+                <label>Giảm học phí (đ)</label>
+                <input
+                  className="input"
+                  type="number"
+                  min="0"
+                  step="1000"
+                  value={discountAmount}
+                  onChange={(e) => setDiscountAmount(Math.max(0, Number(e.target.value) || 0))}
+                />
+              </div>
+              <div className="field" style={{ margin: 0 }}>
+                <label>Tên / Mã khóa hiển thị</label>
+                <input
+                  className="input"
+                  value={courseName}
+                  onChange={(e) => setCourseName(e.target.value)}
+                  placeholder={enrollment.course_name}
+                />
               </div>
             </div>
+            </>
           )}
 
-          {courseWillChange && (
+          <div style={{ padding: '8px 10px', borderRadius: 8, background: 'var(--bg-surface)', fontSize: 13, display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div>
+              Khóa học: <strong style={{ color: 'var(--primary)' }}>{effectiveCourseName}</strong> ({level || '—'} • {classFormat} •{' '}
+              <strong>{effectiveSessions} buổi</strong>, còn <strong>{projectedRemaining}b</strong>)
+            </div>
+            <div>
+              Thành tiền: <strong style={{ color: 'var(--primary)' }}>{formatMoney(effectiveFinalFee)}</strong>
+              {pricingOrSessionsChanged && (
+                <span style={{ fontSize: 12, color: 'var(--text-muted)', marginLeft: 6 }}>
+                  (cũ: {enrollment.total_sessions}b — {formatMoney(enrollment.final_fee)})
+                </span>
+              )}
+            </div>
+          </div>
+
+          {pricingOrSessionsChanged && (
             <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5 }}>
               <input type="checkbox" checked={syncInvoice} onChange={(e) => setSyncInvoice(e.target.checked)} />
-              Đồng bộ hóa đơn học phí &amp; Cổng Phụ huynh theo khóa mới
+              Đồng bộ hóa đơn học phí &amp; Cổng Phụ huynh theo số buổi / học phí mới
             </label>
           )}
         </div>
@@ -2415,6 +2681,553 @@ export function FirstPackageRenewalModal({
           </div>
         </div>
       </div>
+    </ModalDialog>
+  );
+}
+
+export function FlexibleEnrollmentModal({ open, studentId, studentName, defaultBranchId = 1, onClose, onSaved }) {
+  const { user, meta, toast } = useApp();
+  const fixedDept = user?.role !== 'admin' && user?.department_scope && user.department_scope !== 'all' ? user.department_scope : '';
+
+  const [activeClasses, setActiveClasses] = useState([]);
+  const [holidays, setHolidays] = useState([]);
+  const [selectedCourseId, setSelectedCourseId] = useState('');
+  const [selectedGroupKey, setSelectedGroupKey] = useState('');
+  const [groupRefStartDate, setGroupRefStartDate] = useState('');
+  const [courseName, setCourseName] = useState('');
+  const [department, setDepartment] = useState(fixedDept || 'Âm nhạc');
+  const [subject, setSubject] = useState('Piano');
+  const [classFormat, setClassFormat] = useState('Nhóm');
+  const [level, setLevel] = useState('');
+  const [curriculumName, setCurriculumName] = useState('');
+  const [teacherId, setTeacherId] = useState('');
+  const [branchId, setBranchId] = useState(defaultBranchId || 1);
+  const [room, setRoom] = useState('Phòng Piano 1');
+  const [days, setDays] = useState(['2', '4']);
+  const [studyTime, setStudyTime] = useState('17:00-18:00');
+  const [startDate, setStartDate] = useState(todayISO());
+  const [totalSessions, setTotalSessions] = useState('8');
+  const [sessionsTouched, setSessionsTouched] = useState(false);
+  const [feePerSession, setFeePerSession] = useState('150000');
+  const [tuitionFee, setTuitionFee] = useState('1200000');
+  const [discountAmount, setDiscountAmount] = useState('0');
+  const [createInvoice, setCreateInvoice] = useState(true);
+  const [conflicts, setConflicts] = useState([]);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setSelectedCourseId('');
+    setSelectedGroupKey('');
+    setGroupRefStartDate('');
+    setCourseName('');
+    setDepartment(fixedDept || 'Âm nhạc');
+    setSubject('Piano');
+    setClassFormat('Nhóm');
+    setLevel('');
+    setCurriculumName('');
+    setTeacherId('');
+    setBranchId(defaultBranchId || meta?.branches?.[0]?.id || 1);
+    setRoom('Phòng Piano 1');
+    setDays(['2', '4']);
+    setStudyTime('17:00-18:00');
+    setStartDate(todayISO());
+    setTotalSessions('8');
+    setSessionsTouched(false);
+    setFeePerSession('150000');
+    setTuitionFee('1200000');
+    setDiscountAmount('0');
+    setCreateInvoice(true);
+    setConflicts([]);
+
+    apiJson('/api/enrollments?status=Đang%20học')
+      .then((res) => setActiveClasses(res.enrollments || []))
+      .catch(() => setActiveClasses([]));
+    apiJson('/api/holidays')
+      .then((res) => setHolidays(res.holidays || []))
+      .catch(() => setHolidays([]));
+  }, [open, defaultBranchId, fixedDept, meta]);
+
+  const numSessions = Math.max(1, Math.round(Number(totalSessions) || 0));
+  const numFeePerSession = Math.max(0, Math.round(Number(feePerSession) || 0));
+  const numTuition = Math.max(0, Math.round(Number(tuitionFee) || 0));
+  const numDiscount = Math.max(0, Math.round(Number(discountAmount) || 0));
+  const finalAmount = Math.max(0, numTuition - numDiscount);
+
+  useEffect(() => {
+    if (!open || !days.length) {
+      setConflicts([]);
+      return;
+    }
+    apiJson('/api/enrollments/conflicts', {
+      method: 'POST',
+      body: {
+        student_id: studentId || null,
+        teacher_id: teacherId || null,
+        room,
+        study_days: days.join(','),
+        study_time: studyTime,
+        start_date: startDate,
+        total_sessions: numSessions,
+        branch_id: branchId || 1,
+      },
+    })
+      .then((res) => setConflicts(res.conflicts || []))
+      .catch(() => setConflicts([]));
+  }, [open, studentId, teacherId, room, days, studyTime, startDate, numSessions, branchId]);
+
+  const runningGroups = buildActiveGroupClasses(activeClasses);
+  const selectedCourse = (meta?.courses || []).find((c) => String(c.id) === selectedCourseId) || null;
+  const selectedGroup = runningGroups.find((g) => g.groupKey === selectedGroupKey) || null;
+
+  const branchHolidays = holidays
+    .filter((h) => !h.branch_id || Number(h.branch_id) === Number(branchId))
+    .map((h) => h.holiday_date);
+  const schedulePreview =
+    startDate && days.length > 0
+      ? calculateCourseSchedule({
+          startDate,
+          studyDays: days.join(','),
+          totalSessions: numSessions,
+          holidays: branchHolidays,
+        })
+      : { expectedEndDate: '' };
+
+  const handleSessionsChange = (rawVal) => {
+    setTotalSessions(rawVal);
+    setSessionsTouched(true);
+    const parsed = Math.max(0, Math.round(Number(rawVal) || 0));
+    const per = Math.max(0, Math.round(Number(feePerSession) || 0));
+    setTuitionFee(String(parsed * per));
+  };
+
+  const handleFeePerSessionChange = (rawVal) => {
+    setFeePerSession(rawVal);
+    const parsedPer = Math.max(0, Math.round(Number(rawVal) || 0));
+    const sess = Math.max(0, Math.round(Number(totalSessions) || 0));
+    setTuitionFee(String(sess * parsedPer));
+  };
+
+  const handleTuitionChange = (rawVal) => {
+    setTuitionFee(rawVal);
+    const parsedTuition = Math.max(0, Math.round(Number(rawVal) || 0));
+    const sess = Math.max(1, Math.round(Number(totalSessions) || 1));
+    setFeePerSession(String(Math.round(parsedTuition / sess)));
+  };
+
+  const handlePickExistingCourse = (cId) => {
+    setSelectedCourseId(cId);
+    const c = (meta?.courses || []).find((x) => String(x.id) === cId);
+    if (!c) return;
+    const per = Math.round(Number(c.price || 0) / Math.max(1, Number(c.sessions_count || 1)));
+    const nextSess = sessionsTouched
+      ? Math.max(1, Math.round(Number(totalSessions) || 1))
+      : Math.max(1, Number(c.sessions_count || 8));
+
+    setCourseName(c.name || '');
+    setDepartment(c.department || fixedDept || 'Âm nhạc');
+    setSubject(c.subject || 'Piano');
+    if (c.class_format) setClassFormat(c.class_format);
+    if (c.level) setLevel(c.level);
+    if (!sessionsTouched) setTotalSessions(String(nextSess));
+    setFeePerSession(String(per));
+    setTuitionFee(String(nextSess * per));
+  };
+
+  const handlePickRunningGroup = (gKey) => {
+    setSelectedGroupKey(gKey);
+    const grp = runningGroups.find((g) => g.groupKey === gKey);
+    if (!grp) {
+      setGroupRefStartDate('');
+      return;
+    }
+    setDepartment(grp.department || fixedDept || 'Âm nhạc');
+    setSubject(grp.subject || 'Piano');
+    setClassFormat(grp.class_format || 'Nhóm');
+    setTeacherId(grp.teacher_id ? String(grp.teacher_id) : '');
+    const grpDays = String(grp.study_days || '2,4')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (grpDays.length) setDays(grpDays);
+    if (grp.study_time) setStudyTime(grp.study_time);
+    if (grp.room) setRoom(grp.room);
+    if (grp.branch_id) setBranchId(Number(grp.branch_id));
+    setGroupRefStartDate(grp.groupStartDate || '');
+
+    if (grp.course_id && !selectedCourseId) {
+      handlePickExistingCourse(String(grp.course_id));
+    } else if (!courseName && grp.course_name) {
+      setCourseName(grp.course_name);
+    }
+  };
+
+  const toggleDay = (d) => {
+    setDays((prev) => (prev.includes(d) ? prev.filter((x) => x !== d) : [...prev, d]));
+  };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (saving) return;
+    if (!days.length) {
+      toast('Vui lòng chọn ít nhất 1 ngày học trong tuần', 'error');
+      return;
+    }
+    const parsedSess = Math.round(Number(totalSessions) || 0);
+    if (parsedSess < 1) {
+      toast('Số buổi học phải từ 1 buổi trở lên', 'error');
+      return;
+    }
+    const finalCourseName =
+      courseName.trim() ||
+      selectedCourse?.name ||
+      `${subject || 'Piano'} ${classFormat} (${parsedSess}b)`;
+
+    setSaving(true);
+    try {
+      const res = await apiJson('/api/enrollments', {
+        method: 'POST',
+        body: {
+          student_id: studentId,
+          course_id: selectedCourseId || null,
+          course_name: finalCourseName,
+          department,
+          subject,
+          class_format: classFormat,
+          level,
+          curriculum_name: curriculumName,
+          teacher_id: teacherId || null,
+          is_custom_sessions: true,
+          auto_resolve_course: false,
+          total_sessions: parsedSess,
+          fee_per_session: numFeePerSession,
+          tuition_fee: numTuition,
+          discount_amount: numDiscount,
+          study_days: days.join(','),
+          study_time: studyTime,
+          start_date: startDate,
+          branch_id: Number(branchId),
+          room,
+          joined_existing_group: Boolean(selectedGroupKey),
+          group_ref_start_date: selectedGroupKey ? groupRefStartDate : '',
+          create_invoice: createInvoice,
+        },
+      });
+      toast(
+        `Đã thêm khóa linh động "${finalCourseName}" (${parsedSess} buổi • ${formatMoney(res.final_fee)})! Dự kiến KT: ${formatDateVN(res.expected_end_date)}`,
+        'success'
+      );
+      onClose();
+      onSaved?.();
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const isGroupFormat = isGroupClassFormat(classFormat);
+
+  return (
+    <ModalDialog
+      open={open}
+      title={`Sửa động — Thêm vào khóa linh động: ${studentName || ''}`}
+      onClose={onClose}
+      maxWidth={820}
+    >
+      <form onSubmit={handleSubmit} className="form-grid">
+        <div
+          className="field field-full"
+          style={{
+            padding: '10px 12px',
+            borderRadius: 10,
+            background: 'var(--bg-subtle)',
+            border: '1px solid var(--border-color)',
+            fontSize: 12.5,
+            color: 'var(--text-secondary)',
+          }}
+        >
+          <strong style={{ color: 'var(--primary)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <SlidersHorizontal size={14} /> Chế độ thêm khóa linh động tự do:
+          </strong>{' '}
+          Chọn khóa học hoặc lớp đã có sẵn, tự do rút ngắn ngày học &amp; số buổi, điền <strong>Số buổi</strong> và{' '}
+          <strong>Số tiền / tiết</strong> — hệ thống tự nhảy tính tổng tiền &amp; ngày kết thúc.
+        </div>
+
+        {/* 1. Chọn khóa có sẵn hoặc ghép lớp đang học */}
+        <div className="field">
+          <label>Chọn khóa học đã có trong danh mục</label>
+          <select className="select" value={selectedCourseId} onChange={(e) => handlePickExistingCourse(e.target.value)}>
+            <option value="">-- Tự do nhập hoặc chọn khóa đã có --</option>
+            {(meta?.courses || []).map((c) => {
+              const per = Math.round(Number(c.price || 0) / Math.max(1, Number(c.sessions_count || 1)));
+              return (
+                <option key={c.id} value={c.id}>
+                  {c.name} • {c.subject} ({c.class_format}) — {c.sessions_count}b • {formatMoney(per)}/tiết
+                </option>
+              );
+            })}
+          </select>
+          {selectedCourse && (
+            <span style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+              Khóa gốc {selectedCourse.sessions_count} buổi ({formatMoney(selectedCourse.price)}) — bạn có thể điền ngắn hơn tùy ý bên dưới.
+            </span>
+          )}
+        </div>
+
+        <div className="field">
+          <label>Hoặc ghép vào lớp / nhóm đang chạy (tự điền GV, lịch, phòng)</label>
+          <select className="select" value={selectedGroupKey} onChange={(e) => handlePickRunningGroup(e.target.value)}>
+            <option value="">-- Không ghép / Tự xếp lịch riêng ({runningGroups.length} lớp đang học) --</option>
+            {runningGroups.map((g) => (
+              <option key={g.groupKey} value={g.groupKey}>
+                {g.class_format} {g.subject} • {formatStudyDays(g.study_days)} ({g.study_time}) • GV {g.teacher_name}
+                {g.room ? ` • ${g.room}` : ''} — {g.memberCount} HV (đã học {g.groupSessionsElapsed}b)
+              </option>
+            ))}
+          </select>
+          {selectedGroup && (
+            <span style={{ fontSize: 11.5, color: 'var(--primary)', marginTop: 2 }}>
+              Đang ghép chung lớp mở từ {formatDateVN(selectedGroup.groupStartDate)} (đã học {selectedGroup.groupSessionsElapsed}b) — số buổi &amp; học phí vẫn tự do bên dưới.
+            </span>
+          )}
+        </div>
+
+        {/* 2. Khối tính tiền tự động nổi bật */}
+        <div
+          className="field field-full"
+          style={{
+            padding: 14,
+            borderRadius: 12,
+            background: 'var(--primary-soft)',
+            border: '2px solid var(--primary)',
+            display: 'grid',
+            gap: 12,
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+            <strong style={{ fontSize: 13.5, color: 'var(--primary)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <Calculator size={16} /> Tự động nhảy tính tiền (Số buổi × Số tiền / tiết)
+            </strong>
+            <span className="badge badge-primary">Linh động tự do</span>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10 }}>
+            <div className="field" style={{ margin: 0 }}>
+              <label>Số buổi học *</label>
+              <input
+                className="input"
+                type="number"
+                min="1"
+                required
+                value={totalSessions}
+                onChange={(e) => handleSessionsChange(e.target.value)}
+                placeholder="VD: 6, 8, 10..."
+              />
+            </div>
+            <div className="field" style={{ margin: 0 }}>
+              <label>Số tiền / tiết (đ) *</label>
+              <input
+                className="input"
+                type="number"
+                min="0"
+                step="1000"
+                required
+                value={feePerSession}
+                onChange={(e) => handleFeePerSessionChange(e.target.value)}
+                placeholder="VD: 150000"
+              />
+            </div>
+            <div className="field" style={{ margin: 0 }}>
+              <label>Tổng học phí (tự nhảy)</label>
+              <input
+                className="input"
+                type="number"
+                min="0"
+                step="1000"
+                value={tuitionFee}
+                onChange={(e) => handleTuitionChange(e.target.value)}
+                style={{ fontWeight: 700 }}
+              />
+            </div>
+            <div className="field" style={{ margin: 0 }}>
+              <label>Giảm học phí (đ)</label>
+              <input
+                className="input"
+                type="number"
+                min="0"
+                step="1000"
+                value={discountAmount}
+                onChange={(e) => setDiscountAmount(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 10,
+              padding: '10px 12px',
+              borderRadius: 9,
+              background: 'var(--bg-surface)',
+              fontSize: 13,
+            }}
+          >
+            <div>
+              <div>
+                Công thức: <strong>{numSessions} buổi</strong> × <strong>{formatMoney(numFeePerSession)}/tiết</strong>
+                {numDiscount > 0 && <> − Giảm <strong>{formatMoney(numDiscount)}</strong></>}
+              </div>
+              {schedulePreview.expectedEndDate && (
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
+                  Thời gian: <strong>{formatDateVN(startDate)}</strong> → Dự kiến kết thúc:{' '}
+                  <strong style={{ color: 'var(--primary)' }}>{formatDateVN(schedulePreview.expectedEndDate)}</strong>{' '}
+                  ({formatStudyDays(days.join(','))})
+                </div>
+              )}
+            </div>
+            <div style={{ textAlign: 'right' }}>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Thành tiền tự tính</div>
+              <div style={{ fontWeight: 800, fontSize: 18, color: 'var(--primary)' }}>{formatMoney(finalAmount)}</div>
+            </div>
+          </div>
+        </div>
+
+        {/* 3. Lịch học linh động */}
+        <div className="field field-full">
+          <label>Ngày học trong tuần (chọn tự do, có thể ít ngày hơn khóa chuẩn)</label>
+          <div className="checkbox-row">
+            {WEEKDAYS.map(([val, lbl]) => (
+              <label key={val} className="day-pill">
+                <input type="checkbox" checked={days.includes(val)} onChange={() => toggleDay(val)} />
+                {lbl}
+              </label>
+            ))}
+          </div>
+        </div>
+
+        <div className="field">
+          <label>Ngày bắt đầu</label>
+          <input className="input" type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+        </div>
+        <div className="field">
+          <label>Giờ học</label>
+          <input className="input" value={studyTime} onChange={(e) => setStudyTime(e.target.value)} placeholder="VD: 17:00-18:00" />
+        </div>
+        <div className="field">
+          <label>Giáo viên phụ trách</label>
+          <select className="select" value={teacherId} onChange={(e) => setTeacherId(e.target.value)}>
+            <option value="">-- Chọn giáo viên --</option>
+            {(meta?.teachers || []).map((t) => (
+              <option key={t.id} value={t.id}>{t.short_name} ({t.full_name})</option>
+            ))}
+          </select>
+        </div>
+        <div className="field">
+          <label>Phòng học</label>
+          <input className="input" value={room} onChange={(e) => setRoom(e.target.value)} placeholder="VD: Phòng Piano 1" />
+        </div>
+
+        <div className="field">
+          <label>Tên khóa hiển thị</label>
+          <input
+            className="input"
+            value={courseName}
+            onChange={(e) => setCourseName(e.target.value)}
+            placeholder={selectedCourse?.name || `${subject} ${classFormat} (${numSessions}b)`}
+          />
+        </div>
+        <div className="field">
+          <label>Hình thức lớp</label>
+          <select className="select" value={classFormat} onChange={(e) => setClassFormat(e.target.value)}>
+            {CLASS_FORMATS.map((f) => (
+              <option key={f.value} value={f.value}>{f.label}</option>
+            ))}
+          </select>
+        </div>
+        <div className="field">
+          <label>Bộ môn</label>
+          <input className="input" list="flex-subject-options" value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="Piano, Guitar..." />
+          <datalist id="flex-subject-options">
+            {SUBJECT_OPTIONS.map((s) => <option key={s} value={s} />)}
+          </datalist>
+        </div>
+        <div className="field">
+          <label>Giáo trình (tùy chọn)</label>
+          <input
+            className="input"
+            list="flex-curriculum-options"
+            value={curriculumName}
+            onChange={(e) => setCurriculumName(e.target.value)}
+            placeholder="VD: HP 1A, Bastien 1..."
+          />
+          <datalist id="flex-curriculum-options">
+            {PIANO_CURRICULUMS.map((c) => <option key={c.name} value={c.name} />)}
+            {(meta?.curriculums || []).map((c) => <option key={`db-${c.id}`} value={c.name} />)}
+          </datalist>
+        </div>
+        <div className="field">
+          <label>Trình độ (tùy chọn)</label>
+          <input className="input" list="flex-level-options" value={level} onChange={(e) => setLevel(e.target.value)} placeholder="SC1, CB1..." />
+          <datalist id="flex-level-options">
+            {LEVEL_OPTIONS.map((lv) => <option key={lv} value={lv} />)}
+          </datalist>
+        </div>
+        <div className="field">
+          <label>Cơ sở</label>
+          <select className="select" value={branchId} onChange={(e) => setBranchId(Number(e.target.value))}>
+            {(meta?.branches || []).map((b) => (
+              <option key={b.id} value={b.id}>{b.name}</option>
+            ))}
+          </select>
+        </div>
+
+        {conflicts.length > 0 && (
+          <div className="field field-full">
+            <div
+              style={{
+                padding: '10px 12px',
+                borderRadius: 8,
+                background: isGroupFormat && !conflicts.some((c) => c.sameStudent) ? 'var(--primary-soft)' : 'var(--warning-bg)',
+                color: isGroupFormat && !conflicts.some((c) => c.sameStudent) ? 'var(--primary)' : 'var(--warning-fg)',
+                fontSize: 13,
+              }}
+            >
+              <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <AlertTriangle size={15} />{' '}
+                {isGroupFormat && !conflicts.some((c) => c.sameStudent)
+                  ? `Đang ghép chung khung giờ lớp ${classFormat} với ${conflicts.length} học viên:`
+                  : `Phát hiện trùng lịch (${conflicts.length}):`}
+              </strong>
+              {conflicts.map((c) => (
+                <div key={c.enrollment_id}>
+                  • {c.student_name} ({c.course_name} - {c.class_format}, {c.study_time})
+                  {c.sameStudent ? ' [Trùng lịch HV]' : ''}
+                  {c.sameTeacher ? ' [Cùng GV]' : ''}
+                  {c.sameRoom ? ' [Cùng Phòng]' : ''}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="field field-full">
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <input type="checkbox" checked={createInvoice} onChange={(e) => setCreateInvoice(e.target.checked)} />
+            Tự động tạo hóa đơn học phí ({formatMoney(finalAmount)})
+          </label>
+        </div>
+
+        <div className="modal-footer field-full">
+          <button type="button" className="btn" onClick={onClose} disabled={saving}>Hủy</button>
+          <button type="submit" className="btn btn-primary" disabled={saving}>
+            {saving ? 'Đang lưu...' : `Xác nhận thêm (${numSessions}b — ${formatMoney(finalAmount)})`}
+          </button>
+        </div>
+      </form>
     </ModalDialog>
   );
 }

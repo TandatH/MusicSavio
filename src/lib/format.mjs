@@ -11,6 +11,63 @@ export function formatDateVN(isoDate) {
   return `${parts[2]}/${parts[1]}/${parts[0]}`;
 }
 
+export function formatHolidayRangeVN(startDate, endDate = '') {
+  const start = String(startDate || '').slice(0, 10);
+  const end = String(endDate || start).slice(0, 10);
+  if (!start) return '—';
+  if (!end || end === start) return formatDateVN(start);
+  return `${formatDateVN(start)} → ${formatDateVN(end)}`;
+}
+
+export function groupHolidayRanges(holidays = []) {
+  const nextIso = (iso) => {
+    const parts = String(iso || '').slice(0, 10).split('-').map(Number);
+    if (parts.length !== 3 || parts.some(Number.isNaN)) return '';
+    const d = new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0);
+    d.setDate(d.getDate() + 1);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+
+  const sorted = [...(holidays || [])]
+    .filter((h) => h && h.holiday_date)
+    .sort((a, b) => {
+      const cmp = String(a.holiday_date).localeCompare(String(b.holiday_date));
+      if (cmp !== 0) return cmp;
+      return Number(a.id || 0) - Number(b.id || 0);
+    });
+
+  const groups = [];
+  for (const h of sorted) {
+    const iso = String(h.holiday_date).slice(0, 10);
+    const name = String(h.name || '').trim();
+    const branchId = h.branch_id == null ? null : Number(h.branch_id);
+    const prev = groups[groups.length - 1];
+
+    if (prev && prev.name === name && prev.branch_id === branchId) {
+      if (iso === prev.end_date || iso === nextIso(prev.end_date)) {
+        prev.end_date = iso;
+        if (h.id != null) prev.ids.push(h.id);
+        prev.dates.push(iso);
+        prev.days = prev.dates.length;
+        continue;
+      }
+    }
+
+    groups.push({
+      key: `${iso}_${h.id ?? groups.length}`,
+      ids: h.id != null ? [h.id] : [],
+      dates: [iso],
+      start_date: iso,
+      end_date: iso,
+      days: 1,
+      name,
+      branch_id: branchId,
+      branch_name: h.branch_name || null,
+    });
+  }
+  return groups;
+}
+
 export function todayISO() {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
